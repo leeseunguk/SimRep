@@ -166,6 +166,36 @@ pub(crate) fn electrodes(
     Ok(mesh)
 }
 
+fn square_segments(v: [f64; 4]) -> &'static [[usize; 2]] {
+    let case = v
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (i, &v)| mask | (usize::from(v < 0.0) << i));
+    // Bilinear asymptotic decider. In saddle cases the denominator
+    // has the known sign of v[0], so test the determinant directly.
+    let determinant = v[0].mul_add(v[2], -v[1] * v[3]);
+    let saddle_low = (case == 5 && determinant > 0.0) || (case == 10 && determinant < 0.0);
+    match case {
+        1 => &[[0, 3]],
+        2 => &[[1, 0]],
+        3 => &[[1, 3]],
+        4 => &[[2, 1]],
+        5 if saddle_low => &[[0, 1], [2, 3]],
+        5 => &[[0, 3], [2, 1]],
+        6 => &[[2, 0]],
+        7 => &[[2, 3]],
+        8 => &[[3, 2]],
+        9 => &[[0, 2]],
+        10 if saddle_low => &[[1, 2], [3, 0]],
+        10 => &[[1, 0], [3, 2]],
+        11 => &[[1, 2]],
+        12 => &[[3, 1]],
+        13 => &[[0, 1]],
+        14 => &[[3, 0]],
+        _ => &[],
+    }
+}
+
 pub(crate) fn isopotential(
     pa: &PotentialArray,
     grid: GridSpec,
@@ -197,31 +227,7 @@ pub(crate) fn isopotential(
                 x + pa.nx * (y + 1),
             ];
             let v = nodes.map(|i| (pa.potentials[i] - level) / scale);
-            let case = v
-                .iter()
-                .enumerate()
-                .fold(0, |mask, (i, &v)| mask | (usize::from(v < 0.0) << i));
-            // The bilinear center chooses connectivity in saddle cells.
-            let center_low = v.iter().sum::<f64>() < 0.0;
-            let pairs: &[[usize; 2]] = match case {
-                1 => &[[0, 3]],
-                2 => &[[1, 0]],
-                3 => &[[1, 3]],
-                4 => &[[2, 1]],
-                5 if center_low => &[[0, 1], [2, 3]],
-                5 => &[[0, 3], [2, 1]],
-                6 => &[[2, 0]],
-                7 => &[[2, 3]],
-                8 => &[[3, 2]],
-                9 => &[[0, 2]],
-                10 if center_low => &[[1, 2], [3, 0]],
-                10 => &[[1, 0], [3, 2]],
-                11 => &[[1, 2]],
-                12 => &[[3, 1]],
-                13 => &[[0, 1]],
-                14 => &[[3, 0]],
-                _ => &[],
-            };
+            let pairs = square_segments(v);
             for pair in pairs {
                 let edge = pair.map(|edge| {
                     // Canonical node order makes neighboring-cell interpolation
@@ -255,4 +261,15 @@ pub(crate) fn isopotential(
         options,
     )?;
     Ok(Mesh { parts: vec![part] })
+}
+
+#[cfg(test)]
+mod saddle_regression {
+    use super::square_segments;
+
+    #[test]
+    fn asymmetric_bilinear_saddle_uses_its_sign_not_cell_center() {
+        assert_eq!(square_segments([-10., 3., -0.1, 3.]), &[[0, 3], [2, 1]]);
+        assert_eq!(square_segments([10., -3., 0.1, -3.]), &[[1, 2], [3, 0]]);
+    }
 }

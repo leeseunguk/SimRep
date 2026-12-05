@@ -56,6 +56,15 @@ impl WorkbenchField {
 }
 
 impl Field for WorkbenchField {
+    fn detector_normals(&self, out: &mut Vec<Vector>) {
+        for instance in &self.instances {
+            instance.detector_normals(out);
+        }
+    }
+
+    fn has_time_dependence(&self) -> bool {
+        self.instances.iter().any(Field::has_time_dependence)
+    }
     fn spatial_scale_mm(&self) -> Option<f64> {
         self.instances
             .iter()
@@ -270,6 +279,17 @@ impl InstanceField {
 }
 
 impl Field for InstanceField {
+    fn detector_normals(&self, out: &mut Vec<Vector>) {
+        if let Some((normal, _)) = self.plane {
+            out.push(normal);
+        }
+    }
+
+    fn has_time_dependence(&self) -> bool {
+        self.voltage_bases
+            .iter()
+            .any(|(_, expression)| expression.is_time_dependent())
+    }
     fn spatial_scale_mm(&self) -> Option<f64> {
         self.adaptive
             .as_ref()
@@ -335,17 +355,23 @@ impl Field for InstanceField {
         let boundary = grid
             .status(local)
             .filter(|s| self.bounds_mm.is_none() || *s != SplatReason::OutsideGrid);
-        boundary.or_else(|| {
-            self.surface.as_ref().and_then(|s| {
-                self.surface_sdf
-                    .as_ref()
-                    .map_or_else(
-                        || s.membership(s.source_point(local)),
-                        |sdf| sdf.membership(s.source_point(local)),
-                    )
-                    .map(|number| SplatReason::SurfaceElectrode { number })
+        boundary
+            .or_else(|| {
+                self.surface.as_ref().and_then(|s| {
+                    self.surface_sdf
+                        .as_ref()
+                        .map_or_else(
+                            || s.membership(s.source_point(local)),
+                            |sdf| sdf.membership(s.source_point(local)),
+                        )
+                        .map(|number| SplatReason::SurfaceElectrode { number })
+                })
             })
-        })
+            .or_else(|| {
+                self.plane
+                    .filter(|(normal, offset)| dot(*normal, position_mm) == *offset)
+                    .map(|_| SplatReason::StopPlane)
+            })
     }
 
     fn intersection(&self, from: Vector, to: Vector) -> Option<(f64, SplatReason)> {
@@ -437,6 +463,55 @@ mod tests {
     use simrep_core::PotentialArray;
 
     const IDENTITY: [Vector; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    #[test]
+    fn instance_detector_detects_a_crossing_inside_a_turning_step() {
+        let mut pa = PotentialArray::new(5, 5, 1);
+        for (i, value) in pa.potentials.iter_mut().enumerate() {
+            *value = -2.0 * (i % 5) as f64 / crate::ELECTRIC_ACCELERATION;
+        }
+        let f = InstanceField::new(
+            GridField::new(pa).unwrap(),
+            [0.; 3],
+            IDENTITY,
+            1.,
+            None,
+            Some(([1., 0., 0.], 1.)),
+        )
+        .unwrap();
+        let p = Particle::new(1., 1., [1.75, 1., 0.], [-2., 0., 0.], 0.).unwrap();
+        let r = fly(
+            &f,
+            &p,
+            &FlightOptions {
+                initial_step_us: 2.,
+                max_step_us: 2.,
+                duration_us: 2.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r.splat_reason, SplatReason::StopPlane);
+        assert!((r.tof_us - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn particle_starting_on_instance_detector_stops_even_if_parallel() {
+        let grid = GridField::new(PotentialArray::new(5, 5, 1)).unwrap();
+        let f = InstanceField::new(
+            grid,
+            [0.0; 3],
+            IDENTITY,
+            1.0,
+            None,
+            Some(([1., 0., 0.], 1.)),
+        )
+        .unwrap();
+        let p = Particle::new(1., 1., [1., 1., 0.], [0., 1., 0.], 0.).unwrap();
+        let r = fly(&f, &p, &FlightOptions::default()).unwrap();
+        assert_eq!(r.splat_reason, SplatReason::StopPlane);
+        assert_eq!(r.tof_us, 0.0);
+    }
 
     #[test]
     fn collision_surface_preserves_grid_field_and_staircase_hits() {

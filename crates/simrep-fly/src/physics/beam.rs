@@ -289,7 +289,7 @@ pub fn fly_beam(
     for p in particles {
         p.validate(o.relativistic)?;
     }
-    if field.time_scale_us().is_some() || field.next_time_event(0.0).is_some() {
+    if field.has_time_dependence() {
         return Err(FlyError("beam mode requires a static external field"));
     }
     let currents =
@@ -325,8 +325,51 @@ pub fn fly_beam(
         normal(states[0])?;
         // Initial cross sections may lie upstream of the leader's launch plane.
         for i in 1..states.len() {
-            match to_plane(field, &particles[i], states[i], states[0], [0.0; 3], 0.0, o)? {
-                Some(s) => states[i] = s,
+            let old = states[i];
+            let initial_hit = field.status(old.position_mm).or_else(|| {
+                o.stop_plane
+                    .filter(|p| old.position_mm[p.axis] == p.coordinate_mm)
+                    .map(|_| SplatReason::StopPlane)
+            });
+            if let Some(reason) = initial_hit {
+                terminations[i] = BeamTermination::Flight(reason);
+                results[i].splat_reason = reason;
+                live.retain(|&j| j != i);
+                continue;
+            }
+            match to_plane(field, &particles[i], old, states[0], [0.0; 3], 0.0, o)? {
+                Some(s) => {
+                    if let Some((_, mut reason)) =
+                        crossing(field, old.position_mm, s.position_mm, o)
+                    {
+                        let mut low = 0.0;
+                        let mut high = s.time_us - old.time_us;
+                        let mut hit_state = s;
+                        for _ in 0..48 {
+                            let middle = (low + high) * 0.5;
+                            if middle == low || middle == high {
+                                break;
+                            }
+                            let probe =
+                                push(field, &particles[i], old, middle, [0.0; 3], o.relativistic);
+                            if let Some((_, hit)) =
+                                crossing(field, old.position_mm, probe.position_mm, o)
+                            {
+                                high = middle;
+                                reason = hit;
+                                hit_state = probe;
+                            } else {
+                                low = middle;
+                            }
+                        }
+                        states[i] = hit_state;
+                        terminations[i] = BeamTermination::Flight(reason);
+                        results[i].splat_reason = reason;
+                        live.retain(|&j| j != i);
+                    } else {
+                        states[i] = s;
+                    }
+                }
                 None => {
                     terminations[i] = BeamTermination::Diverged;
                     live.retain(|&j| j != i);

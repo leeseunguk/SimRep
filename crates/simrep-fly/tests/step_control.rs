@@ -415,3 +415,36 @@ fn curved_event_proposals_preserve_the_verified_time_bracket() {
     let count = samples.load(Ordering::Relaxed);
     assert!(count <= 100, "sample count: {count}");
 }
+
+#[test]
+fn turning_step_detects_first_crossing_of_an_axis_plane() {
+    use simrep_fly::{
+        AnalyticField, ELECTRIC_ACCELERATION, FieldSample, FlightOptions, Integrator, Particle,
+        SplatReason, StopPlane, fly,
+    };
+    let field = AnalyticField(|_, _| FieldSample {
+        electric_v_per_mm: [2.0 / ELECTRIC_ACCELERATION, 0.0, 0.0],
+        ..Default::default()
+    });
+    let particle = Particle::new(1.0, 1.0, [0.75, 0.0, 0.0], [-2.0, 0.0, 0.0], 0.0).unwrap();
+    for integrator in [Integrator::Rk45, Integrator::Boris] {
+        let result = fly(
+            &field,
+            &particle,
+            &FlightOptions {
+                integrator,
+                initial_step_us: 2.0,
+                max_step_us: 2.0,
+                duration_us: 2.0,
+                stop_plane: Some(StopPlane {
+                    axis: 0,
+                    coordinate_mm: 0.0,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.splat_reason, SplatReason::StopPlane);
+        assert!((result.tof_us - 0.5).abs() < 1e-10);
+    }
+}

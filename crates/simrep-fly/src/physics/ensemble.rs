@@ -201,7 +201,13 @@ pub fn fly_ensemble(
     });
     let mut pending = 0;
     let mut live = Vec::new();
-    let mut time = order.first().map_or(0.0, |&i| states[i].time_us);
+    // Keep the integration clock relative to the first birth. Absolute
+    // timestamps are still used for field evaluation and output, but their
+    // ULP must not change how much time the accepted kicks advance.
+    let epoch = order.first().map_or(0.0, |&i| states[i].time_us);
+    let birth: Vec<_> = states.iter().map(|state| state.time_us - epoch).collect();
+    let mut observed = birth.clone();
+    let mut time = 0.0;
     let mut step = o.initial_step_us.clamp(o.min_step_us, o.max_step_us);
     let mut global_steps = 0;
     let mut rejected_steps = 0;
@@ -210,7 +216,7 @@ pub fn fly_ensemble(
     let start = Instant::now();
     while pending < order.len() || !live.is_empty() {
         // Insert births before the next force evaluation, at their exact time.
-        while pending < order.len() && particles[order[pending]].initial.time_us <= time {
+        while pending < order.len() && birth[order[pending]] <= time {
             let i = order[pending];
             pending += 1;
             let initial_hit = field.status(states[i].position_mm).or_else(|| {
@@ -229,7 +235,7 @@ pub fn fly_ensemble(
         }
         if live.is_empty() {
             if pending < order.len() {
-                time = particles[order[pending]].initial.time_us;
+                time = birth[order[pending]];
                 continue;
             }
             break;
@@ -239,7 +245,7 @@ pub fn fly_ensemble(
         }
         let mut h = step.min(o.max_step_us);
         for &i in &live {
-            h = h.min(particles[i].initial.time_us + o.duration_us - time);
+            h = h.min((birth[i] - time) + o.duration_us);
             h = h.min(step_control.step_limit_us(
                 field,
                 states[i],
@@ -247,10 +253,10 @@ pub fn fly_ensemble(
             ));
         }
         if pending < order.len() {
-            h = h.min(particles[order[pending]].initial.time_us - time);
+            h = h.min(birth[order[pending]] - time);
         }
-        if let Some(edge) = field.next_time_event(time) {
-            h = h.min(edge - time);
+        if let Some(edge) = field.next_time_event(epoch + time) {
+            h = h.min(edge - (epoch + time));
         }
         // Keep the force-time drift inside absorbing geometry. Acceleration
         // can still change the final crossing; that is handled after the push.
@@ -375,8 +381,9 @@ pub fn fly_ensemble(
                                 + fraction
                                     * (next.velocity_mm_per_us[a] - old.velocity_mm_per_us[a])
                         }),
-                        time_us: time,
+                        time_us: epoch + time,
                     };
+                    observed[i] = time;
                     finished[i] = true;
                     results[i].splat_reason = reason;
                 }
@@ -409,13 +416,15 @@ pub fn fly_ensemble(
                         old.velocity_mm_per_us[a]
                             + f * (next.velocity_mm_per_us[a] - old.velocity_mm_per_us[a])
                     }),
-                    time_us: time + f * h,
+                    time_us: epoch + (time + f * h),
                 };
+                observed[i] = time + f * h;
                 finished[i] = true;
                 results[i].splat_reason = reason;
             } else {
-                next.time_us = end;
-                if end >= particles[i].initial.time_us + o.duration_us {
+                observed[i] = end;
+                next.time_us = epoch + end;
+                if end >= birth[i] + o.duration_us {
                     finished[i] = true;
                 }
             }
@@ -440,7 +449,7 @@ pub fn fly_ensemble(
     }
     for (i, result) in results.iter_mut().enumerate() {
         result.final_state = states[i];
-        result.tof_us = states[i].time_us - particles[i].initial.time_us;
+        result.tof_us = observed[i] - birth[i];
         result.rejected_steps = rejected_steps;
         if !finished[i] {
             result.splat_reason = SplatReason::StepLimit;

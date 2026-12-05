@@ -509,3 +509,15 @@ fn uniform_cylinder_pic_expansion_matches_envelope() {
     );
     assert!((radius / expected - 1.0).abs() < 0.005);
 }
+
+#[test]
+fn a_large_birth_timestamp_does_not_bias_coupled_free_drift() {
+    let o = options(0.001, 1.0, ChargeMode::Factor(0.0));
+    for birth in [0.0, 1e12] {
+        let p = particle([0., 0., 0.], [1., 0., 0.], birth);
+        let mut space = SpaceCharge::Direct(DirectCharge::default());
+        let r = fly_ensemble(&zero(), &[p], &o, &mut space).unwrap();
+        assert!((r.results[0].final_state.position_mm[0] - 1.0).abs() < 1e-10);
+        assert!((r.results[0].tof_us - 1.0).abs() < 1e-12);
+    }
+}

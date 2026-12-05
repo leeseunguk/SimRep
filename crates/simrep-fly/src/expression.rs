@@ -72,6 +72,11 @@ impl VoltageExpression {
         self.0.wgsl(true)
     }
 
+    /// Whether the expression reads time or contains an explicit switch.
+    pub fn is_time_dependent(&self) -> bool {
+        self.0.time_dependent()
+    }
+
     /// Explicit step/pulse edges strictly after this absolute time.
     pub fn next_event(&self, time_us: f64) -> Option<f64> {
         self.0.next_event(time_us)

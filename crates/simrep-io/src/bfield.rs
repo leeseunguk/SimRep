@@ -160,6 +160,66 @@ fn units(header: &str) -> (Option<LengthUnit>, Option<FluxUnit>) {
     (length, flux)
 }
 
+fn uniform_unit<T: Copy + PartialEq>(
+    mut detected: impl Iterator<Item = T>,
+) -> io::Result<Option<T>> {
+    let first = detected.next();
+    if let Some(first) = first {
+        if detected.any(|unit| unit != first) {
+            return Err(invalid(
+                "selected magnetic columns use mixed units; normalize the input first",
+            ));
+        }
+    }
+    Ok(first)
+}
+
+/// A delimited, column-labeled header can contain auxiliary columns in
+/// different units. Only the columns that actually feed the grid count.
+fn column_units(
+    header: &str,
+    columns: &[usize],
+    coordinate_count: usize,
+    options: &ReadOptions,
+) -> io::Result<Option<(Option<LengthUnit>, Option<FluxUnit>, usize)>> {
+    for (line_number, line) in header
+        .lines()
+        .enumerate()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let label = line.trim().trim_start_matches(['%', '#', '!', '/']).trim();
+        let delimiter = options
+            .delimiter
+            .or_else(|| label.contains(',').then_some(','))
+            .or_else(|| label.contains(';').then_some(';'))
+            .or_else(|| label.contains('\t').then_some('\t'));
+        let Some(delimiter) = delimiter else { continue };
+        let labels: Vec<_> = label.split(delimiter).collect();
+        if columns.iter().any(|&i| i >= labels.len()) {
+            continue;
+        }
+        let selected: Vec<_> = columns.iter().map(|&i| units(labels[i])).collect();
+        if !labels.iter().any(|label| {
+            let (length, flux) = units(label);
+            length.is_some() || flux.is_some()
+        }) {
+            continue;
+        }
+        let length = match options.length_unit {
+            Some(unit) => Some(unit),
+            None => uniform_unit(selected[..coordinate_count].iter().filter_map(|u| u.0))?,
+        };
+        let flux = match options.flux_unit {
+            Some(unit) => Some(unit),
+            None => uniform_unit(selected[coordinate_count..].iter().filter_map(|u| u.1))?,
+        };
+        return Ok(Some((length, flux, line_number)));
+    }
+    Ok(None)
+}
+
 pub fn parse(text: &str, options: &ReadOptions) -> io::Result<MagneticGrid> {
     let axisymmetric = options.format == Format::Axisymmetric;
     let width = if axisymmetric { 4 } else { 6 };
@@ -293,14 +353,33 @@ pub fn parse(text: &str, options: &ReadOptions) -> io::Result<MagneticGrid> {
     if rows.is_empty() {
         return Err(invalid("magnetic map contains no data"));
     }
-    let (detected_length, detected_flux) = units(&header);
+    let positional = if grid_mode {
+        None
+    } else {
+        column_units(&header, &columns, if axisymmetric { 2 } else { 3 }, options)?
+    };
+    let (label_length, label_flux, global_header) = match positional {
+        Some((length, flux, column_line)) => {
+            let global = header
+                .lines()
+                .enumerate()
+                .filter_map(|(i, line)| (i != column_line).then_some(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (length, flux, global)
+        }
+        None => (None, None, header),
+    };
+    let (header_length, header_flux) = units(&global_header);
     let length_unit = options
         .length_unit
-        .or(detected_length)
+        .or(label_length)
+        .or(header_length)
         .unwrap_or(LengthUnit::Mm);
     let flux_unit = options
         .flux_unit
-        .or(detected_flux)
+        .or(label_flux)
+        .or(header_flux)
         .unwrap_or(FluxUnit::Gauss);
     let mut points = Vec::with_capacity(rows.len());
     for row in rows {
@@ -392,6 +471,25 @@ pub fn parse(text: &str, options: &ReadOptions) -> io::Result<MagneticGrid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_columns_do_not_override_selected_grid_units() {
+        let text = "x[m],y[m],z[m],Bx[T],By[T],Bz[T],Bnorm[mT],probe_offset[mm]\n0,0,0,0.1,0.2,0.3,374.166,10\n0.001,0,0,0.1,0.2,0.3,374.166,10";
+        let options = ReadOptions {
+            format: Format::Delimited,
+            columns: Some(vec![0, 1, 2, 3, 4, 5]),
+            ..Default::default()
+        };
+        let grid = parse(text, &options).unwrap();
+        assert_eq!(grid.spacing_mm[0], 1.0);
+        assert_eq!(grid.values_gauss[0], [1000.0, 2000.0, 3000.0]);
+        assert!(parse(&text.replace("By[T]", "By[mT]"), &options).is_err());
+        let omitted = text.replace("Bx[T],By[T],Bz[T]", "Bx,By,Bz");
+        assert_eq!(
+            parse(&omitted, &options).unwrap().values_gauss[0],
+            [0.1, 0.2, 0.3]
+        );
+    }
 
     #[test]
     fn export_headers_units_column_order_and_fortran_numbers() {

@@ -859,6 +859,7 @@ pub fn run(mut options: FlyOptions) -> GpuResult<()> {
     // Expand the entire source before partitioning: FLY2 sampling and birth
     // order are properties of the original run, not of an individual worker.
     let total_ions = particle_data.len();
+    let particle_source = flight_shards::particle_source_sha256(&particle_data);
     let indices: Vec<_> = (0..total_ions)
         .filter(|&i| options.shard.is_none_or(|s| s.contains(i)))
         .collect();
@@ -1481,7 +1482,7 @@ pub fn run(mut options: FlyOptions) -> GpuResult<()> {
         gpu.as_ref().map(|g| (g.info.backend, g.info.device_type)),
     );
     let run_hash = flight_shards::sha256(&serde_json::to_vec(
-        &serde_json::json!({"inputs": identity, "execution": execution}),
+        &serde_json::json!({"inputs": identity, "execution": execution, "particle_source_sha256": particle_source}),
     )?);
     let mut summary = serde_json::json!({
         "schema_version": 1, "simrep_version": env!("CARGO_PKG_VERSION"), "ion_count": particles.len(), "total_ions": total_ions, "run_hash": run_hash,

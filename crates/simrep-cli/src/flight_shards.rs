@@ -51,6 +51,31 @@ pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The expanded source includes values produced by FLY2 imports and field
+/// queries. Hash it before sharding so all workers certify the same particles.
+pub fn particle_source_sha256(particles: &[simrep_io::ParticleDefinition]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"simrep-particle-source-v1");
+    digest.update((particles.len() as u64).to_le_bytes());
+    for particle in particles {
+        for value in [
+            particle.birth_time_us,
+            particle.mass_amu,
+            particle.charge_e,
+            particle.energy_ev,
+            particle.charge_weight,
+            particle.color,
+        ]
+        .into_iter()
+        .chain(particle.position_mm)
+        .chain(particle.direction)
+        {
+            digest.update(value.to_bits().to_le_bytes());
+        }
+    }
+    format!("{:x}", digest.finalize())
+}
+
 pub fn sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".json");
@@ -483,6 +508,16 @@ pub fn merge(options: MergeOptions) -> GpuResult<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn particles_from_different_helper_revisions_have_different_identity() {
+        let a = simrep_io::parse_ion("0,1,1,0,0,0,0,0,12\n").unwrap();
+        let b = simrep_io::parse_ion("0,1,1,0,0,0,0,0,48\n").unwrap();
+        assert_ne!(
+            super::particle_source_sha256(&a),
+            super::particle_source_sha256(&b)
+        );
+    }
     use super::*;
 
     #[test]

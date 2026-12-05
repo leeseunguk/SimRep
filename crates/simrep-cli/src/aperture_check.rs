@@ -117,13 +117,17 @@ fn measure(
     if let Some(start) = start {
         intervals.push((start, 1.0));
     }
-    let &(start, end) = intervals
-        .iter()
-        .find(|&&(s, e)| s < 0.5 && e > 0.5)
-        .ok_or("line midpoint is not inside a sampled vacuum interval")?;
-    if start == 0.0 || end == 1.0 {
+    // The central aperture is bounded by the first actual surface on
+    // each side of the midpoint, not the first sampled occupancy change.
+    // A thin electrode entirely between samples must not get skipped.
+    let line_midpoint = point(0.5);
+    let left = surface.first_hit(line_midpoint, from);
+    let right = surface.first_hit(line_midpoint, to);
+    let (Some((left, _)), Some((right, _))) = (left, right) else {
         return Err("midpoint vacuum interval must be bounded by surfaces on both sides".into());
-    }
+    };
+    let start = (1.0 - left) * 0.5;
+    let end = (1.0 + right) * 0.5;
     let mut fixed = [0usize; 3];
     for i in 0..3 {
         if i != axis {
@@ -171,7 +175,7 @@ fn measure(
         .map(|&(s, e)| json!({"start": point(s), "end": point(e), "width_mm": (e-s)*length}))
         .collect();
     Ok(
-        json!({"line":line,"staircase_mm":staircase,"effective_mm":effective,"exact_mm":exact,"diff_mm":diff,"diff_cells":diff/h,"vacuum_intervals":vacuum_intervals,"warnings":warnings}),
+        json!({"line":line,"vacuum_intervals_are_sampled":true,"staircase_mm":staircase,"effective_mm":effective,"exact_mm":exact,"diff_mm":diff,"diff_cells":diff/h,"vacuum_intervals":vacuum_intervals,"warnings":warnings}),
     )
 }
 
@@ -233,6 +237,33 @@ pub fn run(options: Options) -> GpuResult<()> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn exact_measure_finds_a_thin_blocker_between_coarse_samples() {
+        let array = PotentialArray::new(11, 3, 1);
+        let surface = SurfaceModel::from_sdfs(
+            [(1.0_f64, 2.0_f64), (6.1, 6.2), (8.0, 9.0)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (lo, hi))| {
+                    let f: Arc<dyn simrep_geom::SignedDistance> =
+                        Arc::new(move |p: [f64; 3]| (lo - p[0]).max(p[0] - hi));
+                    (i + 1, f)
+                })
+                .collect(),
+            1e-10,
+        )
+        .unwrap();
+        let info = measure(
+            &array,
+            [0.; 3],
+            &surface,
+            [1.5, 1., 0., 8.5, 1., 0.],
+            Some(1.),
+        )
+        .unwrap();
+        assert!((info["exact_mm"].as_f64().unwrap() - 4.1).abs() < 1e-6);
+    }
 
     fn slit(cylindrical: bool) -> (PotentialArray, SurfaceModel) {
         let mut pa = PotentialArray::new(11, 3, 1);

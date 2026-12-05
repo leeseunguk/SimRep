@@ -37,6 +37,14 @@ pub trait Field: Sync {
         None
     }
 
+    /// Known time variation even when no phase scale or edge can be inferred.
+    fn has_time_dependence(&self) -> bool {
+        self.time_scale_us().is_some() || self.next_time_event(0.0).is_some()
+    }
+
+    /// Normals of configured detector planes, used to bracket turning tracks.
+    fn detector_normals(&self, _out: &mut Vec<Vector>) {}
+
     fn status(&self, _position_mm: Vector) -> Option<SplatReason> {
         None
     }
@@ -848,6 +856,9 @@ impl Superposition {
 }
 
 impl Field for Superposition {
+    fn has_time_dependence(&self) -> bool {
+        true
+    }
     fn spatial_scale_mm(&self) -> Option<f64> {
         self.bases[0].grid.spatial_scale_mm()
     }

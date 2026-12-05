@@ -88,9 +88,12 @@ impl MagneticPa {
         array.field_type = FieldType::Electrostatic;
         let grid = GridField::with_reconstruction(array, Reconstruction::BoundaryAware)?
             .with_node_cell_collisions();
+        // The reconstructed B is an axial vector. The placement matrix
+        // is allowed to be improper, unlike imported vector-map placement.
+        let handedness = dot(cross(axes[0], axes[1]), axes[2]).signum();
         Ok(Self {
             instance: InstanceField::new(grid, origin_mm, axes, scale, bounds_mm, None)?,
-            factor: ng * scale,
+            factor: ng * scale * handedness,
             polarity_axis: None,
             sector: None,
         })
@@ -498,6 +501,14 @@ pub struct Electromagnetic<E, B> {
 }
 
 impl<E: Field, B: Field> Field for Electromagnetic<E, B> {
+    fn detector_normals(&self, out: &mut Vec<Vector>) {
+        self.electric.detector_normals(out);
+        self.magnetic.detector_normals(out);
+    }
+
+    fn has_time_dependence(&self) -> bool {
+        self.electric.has_time_dependence() || self.magnetic.has_time_dependence()
+    }
     fn spatial_scale_mm(&self) -> Option<f64> {
         self.electric
             .spatial_scale_mm()

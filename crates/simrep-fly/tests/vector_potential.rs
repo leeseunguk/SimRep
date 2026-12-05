@@ -162,3 +162,19 @@ fn scalar_material_mask_stops_at_exact_thin_cell_without_changing_vacuum_field()
     assert!(matches!(result.splat_reason, SplatReason::Electrode { .. }));
     assert!((result.final_state.position_mm[0] - 1.25).abs() < 1e-10);
 }
+
+#[test]
+fn scalar_magnetic_placement_transforms_b_as_an_axial_vector() {
+    let pa = array(Symmetry::Planar, |_, y, _| -y);
+    let field = MagneticPa::placed(
+        pa,
+        100.0,
+        [0.0; 3],
+        [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        1.0,
+        None,
+    )
+    .unwrap();
+    let b = field.sample([-1.0, 1.0, 1.0], 0.0).magnetic_gauss;
+    assert!((b[1] + 100.0).abs() < 1e-9, "{b:?}");
+}

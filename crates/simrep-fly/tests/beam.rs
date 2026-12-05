@@ -357,3 +357,46 @@ fn uniform_current_cylinder_envelope_and_second_order_convergence() {
     assert!(errors[2] / expected < 1e-4);
     assert!(errors[0] / errors[1] > 3.7 && errors[1] / errors[2] > 3.7);
 }
+
+#[test]
+fn upstream_follower_hits_detector_before_reaching_first_leader_plane() {
+    let field = AnalyticField(|_, _| FieldSample::default());
+    let leader = particle([2., 0., 0.], [1., 0., 0.], 0., 1.);
+    let follower = particle([0., 0., 0.], [1., 0., 0.], 0., 1.);
+    let mut opts = options(0.001, 0.5);
+    opts.current_a = 0.0;
+    opts.flight.stop_plane = Some(simrep_fly::StopPlane {
+        axis: 0,
+        coordinate_mm: 1.,
+    });
+    let res = fly_beam(&field, &[leader, follower], &opts).unwrap();
+    assert_eq!(
+        res.terminations[1],
+        BeamTermination::Flight(SplatReason::StopPlane)
+    );
+    assert!((res.ensemble.results[1].tof_us - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn a_voltage_ramp_is_not_a_static_beam_field() {
+    use simrep_core::PotentialArray;
+    use simrep_fly::{GridField, InstanceField, VoltageExpression};
+    let grid = GridField::new(PotentialArray::new(3, 3, 1)).unwrap();
+    let field = InstanceField::new(
+        grid.clone(),
+        [0.; 3],
+        [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        1.,
+        None,
+        None,
+    )
+    .unwrap()
+    .with_voltage_expressions(vec![(
+        grid,
+        VoltageExpression::parse("t", &Default::default()).unwrap(),
+    )])
+    .unwrap();
+    let p = particle([1., 1., 0.], [1., 0., 0.], 10., 1.);
+    let error = fly_beam(&field, &[p], &options(0.001, 0.5)).err().unwrap();
+    assert_eq!(error.0, "beam mode requires a static external field");
+}

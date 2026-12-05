@@ -664,6 +664,33 @@ fn event(
     }
 }
 
+// An accepted step can cross an axis detector twice. For a guarded axis,
+// use turning points of an endpoint Hermite interpolant to propose shorter
+// trials. A candidate is accepted only if re-integration brackets a hit.
+fn detector_turns(x0: f64, x1: f64, v0: f64, v1: f64, h: f64) -> [f64; 2] {
+    let delta = x1 - x0;
+    let m0 = h * v0;
+    let m1 = h * v1;
+    let a = 3.0 * (m0 + m1 - 2.0 * delta);
+    let b = 2.0 * (3.0 * delta - 2.0 * m0 - m1);
+    let c = m0;
+    if a.abs() <= f64::EPSILON * (b.abs() + c.abs()) {
+        return [if b != 0.0 { -c / b } else { f64::NAN }, f64::NAN];
+    }
+    let disc = b.mul_add(b, -4.0 * a * c);
+    if disc < 0.0 {
+        return [f64::NAN; 2];
+    }
+    let q = -0.5 * (b + disc.sqrt().copysign(b));
+    if q == 0.0 {
+        [f64::NAN; 2]
+    } else {
+        let mut roots = [q / a, c / q];
+        roots.sort_by(f64::total_cmp);
+        roots
+    }
+}
+
 fn fly_validated(
     field: &impl Field,
     particle: &Particle,
@@ -715,6 +742,11 @@ fn fly_physics(
     } else {
         (None, None)
     };
+    let mut detectors = Vec::new();
+    field.detector_normals(&mut detectors);
+    if let Some(plane) = options.stop_plane {
+        detectors.push(std::array::from_fn(|a| f64::from(a == plane.axis)));
+    }
     let mut trajectory = options.sample_every.map(|_| vec![particle.initial]);
     let initial = field.status(p);
     let mut departing = launch
@@ -778,7 +810,7 @@ fn fly_physics(
         // Rejected trials and event probes share their initial derivative.
         // The final RK stage is FSAL, but its state and time must match exactly:
         // collisions can change velocity and voltage edges sample the left side.
-        let mut trial = |h, estimate_error| {
+        let trial = |h, estimate_error, cache: &mut RkCache| {
             process
                 .as_deref()
                 .and_then(|p| p.trial(field, &y, absolute_time, h, ratio, options))
@@ -792,14 +824,14 @@ fn fly_physics(
                             (absolute_time, particle.initial.time_us + endpoint.sum, h),
                             ratio,
                             options,
-                            &mut cache,
+                            cache,
                             estimate_error,
                         )
                     }
                     Integrator::Boris => (boris(field, &y, absolute_time, h, ratio, options), 0.0),
                 })
         };
-        let (mut next, error) = trial(h, true);
+        let (mut next, error) = trial(h, true, &mut cache);
         if next.iter().any(|v| !v.is_finite()) || !error.is_finite() {
             reason = Some(SplatReason::NonFinite);
             break;
@@ -814,8 +846,50 @@ fn fly_physics(
             h = reduced;
             continue;
         }
-        if let Some((_, mut hit)) = event(field, position(&y), position(&next), options, departing)
-        {
+        let mut detected = event(field, position(&y), position(&next), options, departing);
+        if !detectors.is_empty() {
+            let v0 = velocity(&y, options.relativistic);
+            let v1 = velocity(&next, options.relativistic);
+            let mut turns: Vec<_> = detectors
+                .iter()
+                .flat_map(|&n| {
+                    detector_turns(
+                        dot(n, position(&y)),
+                        dot(n, position(&next)),
+                        dot(n, v0),
+                        dot(n, v1),
+                        h,
+                    )
+                })
+                .collect();
+            turns.sort_unstable_by(f64::total_cmp);
+            turns.dedup();
+            let full_endpoint = cache.last;
+            let mut shortened = false;
+            for turn in turns {
+                if !(turn > 0.0 && turn < 1.0) {
+                    continue;
+                }
+                let dt = h * turn;
+                let (probe, probe_error) = trial(dt, false, &mut cache);
+                if !probe_error.is_finite() || probe.iter().any(|v| !v.is_finite()) {
+                    continue;
+                }
+                if let Some(first) =
+                    event(field, position(&y), position(&probe), options, departing)
+                {
+                    next = probe;
+                    h = dt;
+                    detected = Some(first);
+                    shortened = true;
+                    break;
+                }
+            }
+            if !shortened {
+                cache.last = full_endpoint;
+            }
+        }
+        if let Some((_, mut hit)) = detected {
             // Re-integrate to the event, rather than linearly interpolating a
             // curved trajectory's position, velocity or time of flight.
             let mut low = 0.0;
@@ -854,7 +928,7 @@ fn fly_physics(
                 }
                 change = (probe_time - previous).abs();
                 previous = probe_time;
-                let (probe, _) = trial(probe_time, false);
+                let (probe, _) = trial(probe_time, false, &mut cache);
                 if let Some((_, localized_hit)) =
                     event(field, position(&y), position(&probe), options, departing)
                 {
@@ -879,7 +953,7 @@ fn fly_physics(
                 low + margin
             };
             if probe_time > low && probe_time < high {
-                let (probe, _) = trial(probe_time, false);
+                let (probe, _) = trial(probe_time, false, &mut cache);
                 if let Some((_, localized_hit)) =
                     event(field, position(&y), position(&probe), options, departing)
                 {
@@ -895,7 +969,7 @@ fn fly_physics(
                     break;
                 }
                 let mid = 0.5 * (low + high);
-                let (probe, _) = trial(mid, false);
+                let (probe, _) = trial(mid, false, &mut cache);
                 if let Some((_, localized_hit)) =
                     event(field, position(&y), position(&probe), options, departing)
                 {
