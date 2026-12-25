@@ -153,7 +153,7 @@ export function HistoryTab() {
                             </Badge>
                           )}
                           {r.stored.dropped && (
-                            <Badge tone="neutral" title={t(r.stored.dropped === "trajectories" ? "runs.droppedTrajectories" : "runs.droppedResults", { cap: config.capMb })}>
+                            <Badge tone="neutral" title={t(r.stored.dropped === "trajectories" ? "runs.droppedTrajectories" : r.stored.dropped === "memory" ? "runs.droppedMemory" : "runs.droppedResults", { cap: config.capMb })}>
                               {t(r.stored.dropped === "trajectories" ? "runs.noTrajectories" : "runs.statsOnly")}
                             </Badge>
                           )}

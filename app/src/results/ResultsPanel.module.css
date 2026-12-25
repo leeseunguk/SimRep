@@ -144,6 +144,17 @@
   content: "";
 }
 
+/* Live re-flying catches up with an edit in a moment: say it only when it does not. */
+.outdated {
+  animation: outdated 1ms 400ms both;
+}
+
+@keyframes outdated {
+  from {
+    visibility: hidden;
+  }
+}
+
 .contextName {
   flex: 1 1 0;
   min-width: 0;

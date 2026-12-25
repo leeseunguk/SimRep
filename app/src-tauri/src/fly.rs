@@ -444,6 +444,12 @@ fn beam(source: &Source, relativistic: bool) -> Result<Vec<Particle>, PaError> {
     let w = cross(d, u);
     let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
     let cos_cone = cone_deg.to_radians().cos();
+    // A prime that does not divide `count`: every direction of the cone is used once.
+    let stride = if count.is_multiple_of(7919) {
+        7907
+    } else {
+        7919
+    };
     (0..count)
         .map(|i| {
             let t = (i as f64 + 0.5) / count as f64;
@@ -457,7 +463,7 @@ fn beam(source: &Source, relativistic: bool) -> Result<Vec<Particle>, PaError> {
                 }
             };
             // Decorrelate angle from position (a line source would otherwise fan out in order).
-            let j = (i * 7919) % count;
+            let j = (i * stride) % count;
             let tj = (j as f64 + 0.5) / count as f64;
             let cos_theta = 1.0 - (1.0 - cos_cone) * tj;
             let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
@@ -1534,6 +1540,29 @@ mod tests {
         assert!((actual.mean - mean).abs() < 1e-14);
         assert!((actual.std - (m2 / n as f64).sqrt()).abs() < 1e-14);
         assert_eq!(arrival_stats(&results[4..]).n, 0);
+    }
+
+    #[test]
+    fn every_ion_count_fills_the_cone() {
+        for count in [7918, 7919, 2 * 7919] {
+            let source = Source::Beam {
+                count,
+                mass_amu: 100.0,
+                charge_e: 1.0,
+                energy_ev: 10.0,
+                position_mm: [0.0; 3],
+                direction: [1.0, 0.0, 0.0],
+                cone_deg: 10.0,
+                shape: Shape::Point,
+                width_mm: 0.0,
+            };
+            let directions: std::collections::HashSet<[u64; 3]> = beam(&source, false)
+                .unwrap()
+                .iter()
+                .map(|p| p.initial.velocity_mm_per_us.map(f64::to_bits))
+                .collect();
+            assert_eq!(directions.len(), count);
+        }
     }
 
     #[test]

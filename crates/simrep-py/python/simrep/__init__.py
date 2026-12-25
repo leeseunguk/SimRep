@@ -134,6 +134,11 @@ class Field:
         if path.suffix.lower() != ".pa0":
             raise ValueError("a fast-adjust field must be written to a .pa0 path")
         adjusted = self.fast_adjust({})
+        # The header must cover the 10 kV bases and the adjusted electrodes;
+        # 10 kV of headroom above at least 100 kV is SIMION's own rule.
+        adjusted.pa.metadata["max_voltage"] = max(
+            adjusted.pa.metadata.get("max_voltage", 0.0), 100000.0,
+            float(np.abs(adjusted.pa.potentials).max()) + 10000.0)
         metadata = copy.deepcopy(adjusted.pa.metadata)
         metadata["pa0"] = None
         for number, values in adjusted.bases.items():
@@ -142,7 +147,7 @@ class Field:
                      PA(values * 10000, self.pa.electrodes, metadata))
         write_pa(path, adjusted.pa)
         if self._cuts is not None:
-            path.with_suffix(".cuts.json").write_text(_json(self._cuts), encoding="utf-8")
+            _native.write_text(os.fspath(path.with_suffix(".cuts.json")), _json(self._cuts))
 
 
 def load_field(path, *, no_cuts=False):
@@ -159,6 +164,8 @@ def load_field(path, *, no_cuts=False):
     elif no_cuts:
         print("surface: staircase (no_cuts disables sibling pickup)", file=sys.stderr)
     path = os.fspath(path)
+    if cuts is not None:
+        _native.check_cuts(path, os.fspath(cuts_path))
     pa = read_pa(path)
     trailer = pa.metadata.get("pa0")
     if not trailer:
@@ -448,6 +455,7 @@ def fly(source, particles, *, voltages=None, voltage_expr=None, parameters=None,
         if surface is not None:
             settings["cuts_json" if isinstance(surface, dict) else "cuts"] = (
                 surface if isinstance(surface, dict) else os.fspath(surface))
+            settings["pa_path"] = source_field._source_path
             if isinstance(cuts, dict):
                 print("surface: in-memory cuts geometry", file=sys.stderr)
     for key in ("magnetic_pa",):

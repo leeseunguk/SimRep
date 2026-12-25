@@ -134,7 +134,13 @@ fn interpolation(grid: Grid, origin: [f64; 3], p: [f64; 3]) -> Vec<(usize, f64)>
 // linear polynomial through that node using the actual cut distance.
 // This remains an affine interpolation of coarse unknowns, so elimination
 // still assembles P^T A P and cannot introduce nonsymmetric interface rows.
-fn trace_node(i: usize, support: &[(usize, f64)], cuts: &CutCells, coarse: &[Node]) -> Node {
+fn trace_node(
+    i: usize,
+    support: &[(usize, f64)],
+    cuts: &CutCells,
+    coarse: &[Node],
+    gauge: f64,
+) -> Node {
     if !cuts.fixed[i] {
         return coarse[i].clone();
     }
@@ -162,7 +168,7 @@ fn trace_node(i: usize, support: &[(usize, f64)], cuts: &CutCells, coarse: &[Nod
         };
         let theta = mirror / (cuts.grid.spacing[a].powi(2) * row.boundary[side]);
         if selected.is_none_or(|(_, t, _)| theta > t) {
-            selected = Some((j, theta, row.voltage[side]));
+            selected = Some((j, theta, row.voltage[side] - gauge));
         }
     }
     selected.map_or_else(
@@ -240,6 +246,7 @@ impl AdaptiveGrid {
                 },
                 origin,
                 electrodes,
+                base.grid,
             )?;
             patches.push(Patch {
                 lo: bounds[0],
@@ -286,13 +293,20 @@ impl AdaptiveGrid {
                 "adaptive relative tolerance must be finite and positive",
             ));
         }
+        // Solve relative to a conductor voltage, as the uniform solver does.
+        // The initial weak residual scales the tolerance: with an absolute
+        // gauge, floating the whole assembly would loosen it arbitrarily.
+        let gauge = std::iter::once(&self.base)
+            .chain(self.patches.iter().map(|p| &p.cuts))
+            .find_map(|cuts| cuts.fixed.iter().position(|&f| f).map(|i| cuts.values[i]))
+            .unwrap_or(0.0);
         let mut count = 0;
         let mut coarse = vec![Node::default(); self.base.values.len()];
         let mut locations = Vec::new();
         for (i, node) in coarse.iter_mut().enumerate() {
             let c = mg::coords(i, self.base.grid.dims);
             if self.base.fixed[i] {
-                node.value = self.base.values[i];
+                node.value = self.base.values[i] - gauge;
             } else if !self
                 .patches
                 .iter()
@@ -309,7 +323,7 @@ impl AdaptiveGrid {
             for (i, node) in nodes.iter_mut().enumerate() {
                 let c = mg::coords(i, patch.cuts.grid.dims);
                 if patch.cuts.fixed[i] {
-                    node.value = patch.cuts.values[i];
+                    node.value = patch.cuts.values[i] - gauge;
                 } else if (0..3).any(|a| {
                     patch.cuts.grid.dims[a] > 1
                         && ((c[a] == 0 && patch.lo[a] > 0)
@@ -319,7 +333,7 @@ impl AdaptiveGrid {
                     let support =
                         interpolation(self.base.grid, self.base.origin, point(&patch.cuts, i));
                     for &(j, w) in &support {
-                        let trace = trace_node(j, &support, &self.base, &coarse);
+                        let trace = trace_node(j, &support, &self.base, &coarse, gauge);
                         node.value += w * trace.value;
                         node.terms
                             .extend(trace.terms.iter().map(|&(k, v)| (k, w * v)));
@@ -336,19 +350,22 @@ impl AdaptiveGrid {
             rows: vec![BTreeMap::new(); count],
             rhs: vec![0.0; count],
         };
-        assemble(&self.base, &coarse, &mut matrix, &source, |c| {
+        assemble(&self.base, &coarse, &mut matrix, gauge, &source, |c| {
             !self.patches.iter().any(|p| {
                 (0..3).all(|a| self.base.grid.dims[a] == 1 || (c[a] >= p.lo[a] && c[a] < p.hi[a]))
             })
         })?;
         for (patch, nodes) in self.patches.iter().zip(&fine) {
-            assemble(&patch.cuts, nodes, &mut matrix, &source, |_| true)?;
+            assemble(&patch.cuts, nodes, &mut matrix, gauge, &source, |_| true)?;
         }
         let matrix = matrix.finish();
         if matrix.diagonal.iter().any(|&d| d <= 0.0 || !d.is_finite()) {
             return Err(mg::invalid(
                 "adaptive operator has an unconstrained degree of freedom",
             ));
+        }
+        if !matrix.rhs.iter().all(|v| v.is_finite()) {
+            return Err(mg::invalid("adaptive voltages overflow the operator"));
         }
         let mut profile = Profile {
             assembly_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -449,11 +466,27 @@ impl AdaptiveGrid {
             rz = next;
         }
         let phase = Instant::now();
-        let patch_values: Vec<Vec<f64>> = fine
+        // Restore the gauge, keeping every prescribed voltage bit for bit.
+        let sample = |cuts: &CutCells, nodes: &[Node]| -> Vec<f64> {
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    if cuts.fixed[i] {
+                        cuts.values[i]
+                    } else {
+                        n.sample(&x) + gauge
+                    }
+                })
+                .collect()
+        };
+        let patch_values: Vec<Vec<f64>> = self
+            .patches
             .iter()
-            .map(|nodes| nodes.iter().map(|n| n.sample(&x)).collect())
+            .zip(&fine)
+            .map(|(patch, nodes)| sample(&patch.cuts, nodes))
             .collect();
-        let mut base: Vec<_> = coarse.iter().map(|n| n.sample(&x)).collect();
+        let mut base = sample(&self.base, &coarse);
         for (i, value) in base.iter_mut().enumerate() {
             let c = mg::coords(i, self.base.grid.dims);
             if let Some((p, values)) = self
@@ -565,6 +598,7 @@ fn assemble(
     cuts: &CutCells,
     nodes: &[Node],
     matrix: &mut MatrixBuilder,
+    gauge: f64,
     source: &impl Fn([f64; 3]) -> f64,
     keep: impl Fn([usize; 3]) -> bool,
 ) -> Result<(), SolveError> {
@@ -618,7 +652,7 @@ fn assemble(
                         };
                         let theta = mirror / (cuts.grid.spacing[a].powi(2) * row.boundary[side]);
                         let boundary = Node {
-                            value: row.voltage[side],
+                            value: row.voltage[side] - gauge,
                             ..Default::default()
                         };
                         matrix.energy(&nodes[node], &boundary, coefficient / theta);

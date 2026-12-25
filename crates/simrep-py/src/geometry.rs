@@ -211,6 +211,7 @@ pub fn refine_geometry<'py>(
             if voltages.insert(*number, *voltage).is_some_and(|v| v != *voltage) { return Err("parts sharing a number need the same voltage".into()); }
             parts.push((*number, shape));
         }
+        file.fit_max_voltage(voltages.values().fold(0_f64, |m, v| m.max(v.abs())));
         if used.contains(&false) { return Err("electrode assignment did not match any geometry part".into()); }
         let tolerance = 1e-9 * (0..3).filter(|&a| dims[a] > 1).map(|a| h[a]).fold(f64::INFINITY, f64::min);
         let mut indices = vec![-1; (*voltages.keys().max().unwrap() + 1).max(32)];

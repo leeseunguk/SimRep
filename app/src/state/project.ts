@@ -89,7 +89,12 @@ const t = (key: MessageKey, params?: Message["params"]) => translate(useApp.getS
 // ------------------------------------------------------------------------------------ paths
 
 const isWindowsPath = (p: string) => /^[a-z]:[\\/]|^\\\\/i.test(p);
-const parts = (p: string) => p.split(/[\\/]+/).filter((s, i) => s !== "" || i === 0);
+/** Path segments; a network share (`\\server\share`) is one, the root. */
+function parts(p: string): string[] {
+  const share = /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+/.exec(p)?.[0];
+  if (share) return [share, ...p.slice(share.length).split(/[\\/]+/).filter(Boolean)];
+  return p.split(/[\\/]+/).filter((s, i) => s !== "" || i === 0);
+}
 
 export function dirname(p: string): string {
   const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
@@ -183,8 +188,14 @@ export function projectTitle(meta: ProjectMeta, lang = useApp.getState().lang): 
   return meta.name ?? (meta.nameKey ? translate(lang, meta.nameKey) : translate(lang, "project.untitled"));
 }
 
+/** Counts opened scenes: a save that finishes after another project was opened must not touch that one. */
+let scene = 0;
+/** Projects and templates being set up: the scene is incomplete, so it is neither saved nor autosaved. */
+let settingUp = 0;
+
 /** Empties the scene (sessions close once no undo step references them). */
 function closeScene(meta: ProjectMeta) {
+  scene++;
   // The autosave offer is for the start of a session; the new project's own autosave replaces it.
   quietly(() => useApp.setState({ objects: [], selectedId: null, selectedElectrode: null, project: meta, recovery: null }));
   resetHistory();
@@ -221,7 +232,11 @@ export function showStart() {
   useApp.getState().setHome(true);
 }
 
+/** Saves run one after another, in the order they were asked for. */
+let saving: Promise<unknown> = Promise.resolve();
+
 export async function saveProject(saveAs = false): Promise<boolean> {
+  if (settingUp) return false; // the busy overlay says what is being opened
   const app = useApp.getState();
   if (!isTauri()) {
     app.toast("info", { key: "project.desktopOnly.title" }, { key: "project.desktopOnly.body" });
@@ -243,20 +258,32 @@ export async function saveProject(saveAs = false): Promise<boolean> {
     if (!picked) return false;
     path = picked.toLowerCase().endsWith(`.${PROJECT_EXTENSION}`) ? picked : `${picked}.${PROJECT_EXTENSION}`;
   }
-  try {
-    await writeText(path, JSON.stringify(serialize(dirname(path)), null, 2));
+  if (settingUp) return false; // another project was opened while the dialog was up
+  const target = path;
+  const mine = scene;
+  const { objects } = useApp.getState();
+  const text = JSON.stringify(serialize(dirname(target)), null, 2);
+  const write = saving.then(async () => {
+    await writeText(target, text);
     // Runs flown before the first save (or kept in the old folder on "save as") go into X.simrep.d.
-    await saveRuns(path);
+    if (mine === scene) await saveRuns(target);
+  });
+  saving = write.catch(() => undefined);
+  try {
+    await write;
   } catch (err) {
     const reason: Message = { key: "project.error.write", params: { detail: backendError(err).detail } };
     app.log("error", { key: "log.projectSaveFailed", params: { file: basename(path), reason } });
     app.toast("error", { key: "toast.projectSaveFailed.title", params: { file: basename(path) } }, reason);
     return false;
   }
-  useApp.setState({ project: { name: stem(path), nameKey: null, path, dir: dirname(path) } });
-  markSaved();
   rememberRecent(path);
-  void clearRecovery();
+  if (mine === scene) {
+    useApp.setState({ project: { name: stem(path), nameKey: null, path, dir: dirname(path) } });
+    markSaved(objects);
+    // Edits made during the save are only in the autosave.
+    if (!useApp.getState().dirty) void clearRecovery();
+  }
   app.log("success", { key: "log.projectSaved", params: { file: path } });
   app.toast("success", { key: "toast.projectSaved.title", params: { name: stem(path) } }, { key: "toast.projectSaved.body", params: { dir: dirname(path) } });
   return true;
@@ -295,13 +322,14 @@ export async function openProject(path?: string): Promise<void> {
 async function loadDocument(doc: ProjectFile, base: string | null, meta: ProjectMeta, stored = false) {
   const app = useApp.getState();
   app.setBusy({ key: "busy.opening", params: { name: projectTitle(meta) } });
-  closeScene(meta);
-  app.setHome(false);
-  if (meta.path) await openRuns(meta.path, doc.runs);
-  else resetRuns(null, doc.runs);
+  settingUp++;
   const missing: string[] = [];
   const fly: { id: string; run: string | null }[] = [];
   try {
+    closeScene(meta);
+    app.setHome(false);
+    if (meta.path) await openRuns(meta.path, doc.runs);
+    else resetRuns(null, doc.runs);
     await quietlyAsync(async () => {
       for (const a of doc.arrays) {
         const path = await locate(a.file, base);
@@ -343,6 +371,7 @@ async function loadDocument(doc: ProjectFile, base: string | null, meta: Project
     useApp.setState({ projection: doc.view.projection, gridVisible: doc.view.grid, selectedId: null, selectedElectrode: null });
     if (doc.view.camera) app.requestView({ type: "camera", state: doc.view.camera });
   } finally {
+    settingUp--;
     resetHistory();
     app.setBusy(null);
   }
@@ -382,6 +411,8 @@ export async function newFromTemplate(id: TemplateId): Promise<void> {
   const title: Message = { key: def.titleKey };
   app.setBusy({ key: "busy.template", params: { name: title } });
   const started = performance.now();
+  settingUp++;
+  let ready = false;
   try {
     closeScene({ ...UNTITLED, nameKey: def.titleKey });
     const created = await createTemplate(id);
@@ -400,6 +431,8 @@ export async function newFromTemplate(id: TemplateId): Promise<void> {
       }));
       return pid;
     });
+    settingUp--;
+    ready = true;
     resetHistory();
     app.setHome(false);
     app.select(arrayId);
@@ -413,6 +446,7 @@ export async function newFromTemplate(id: TemplateId): Promise<void> {
     app.log("error", { key: "log.templateFailed", params: { name: title, detail } });
     app.toast("error", { key: "toast.templateFailed.title", params: { name: title } }, { key: "toast.templateFailed.body", params: { detail } });
   } finally {
+    if (!ready) settingUp--;
     app.setBusy(null);
   }
 }
@@ -440,7 +474,7 @@ const recoveryLocation = () => (recoveryFile ??= recoveryPath());
 
 async function writeRecovery() {
   const s = useApp.getState();
-  if (!s.dirty || !s.objects.some((o) => o.kind === "pa" || o.kind === "mesh")) return;
+  if (settingUp || !s.dirty || !s.objects.some((o) => o.kind === "pa" || o.kind === "mesh")) return;
   const doc = serialize(s.project.path ? dirname(s.project.path) : null);
   doc.recovery = { meta: s.project };
   try {

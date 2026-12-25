@@ -1,5 +1,6 @@
+use simrep_geom::Sdf;
 use simrep_solve::{
-    dielectric::Permittivity,
+    dielectric::{Permittivity, Region},
     gpu::{Backends, Gpu, GpuResult},
     mg::{Geometry, Grid, Options},
 };
@@ -14,6 +15,7 @@ fn main() -> GpuResult<()> {
             "dielectric GPU: {} ({:?}, {:?})",
             gpu.info.name, gpu.info.backend, gpu.info.device_type
         );
+        check_dielectric_on_metal(&gpu)?;
         for (dims, geometry) in [
             ([17, 15, 13], Geometry::Planar),
             ([19, 17, 1], Geometry::Planar),
@@ -91,6 +93,49 @@ fn main() -> GpuResult<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// The CPU counterpart is `dielectric_ending_at_metal_has_no_false_vacuum_gap`.
+/// Filling the whole gap up to the metal must leave V linear.
+fn check_dielectric_on_metal(gpu: &Gpu) -> GpuResult<()> {
+    let n = 13;
+    let grid = Grid {
+        dims: [n, 5, 1],
+        spacing: [0.05; 3],
+        geometry: Geometry::Planar,
+    };
+    let fixed: Vec<_> = (0..n * 5).map(|i| i % n == 0 || i % n == n - 1).collect();
+    let shape = Sdf::Plane {
+        normal: [1.0, 0.0, 0.0],
+        offset: 0.6 - 1e-12,
+    };
+    let material = Permittivity::from_regions(
+        grid,
+        &fixed,
+        [0.0; 3],
+        1.0,
+        &[Region {
+            relative_permittivity: 10.0,
+            shape: &shape,
+        }],
+    )?;
+    for native in [false, true] {
+        if native && !gpu.has_f64() {
+            continue;
+        }
+        let mut values: Vec<_> = (0..n * 5)
+            .map(|i| f64::from(i % n == n - 1) * 100.0)
+            .collect();
+        let report =
+            material.solve_gpu_with_precision(gpu, &mut values, Options::default(), native)?;
+        assert!(report.converged);
+        let error = (0..n * 5)
+            .map(|i| (values[i] - 100.0 * (i % n) as f64 / 12.0).abs())
+            .fold(0.0, f64::max);
+        assert!(error < 1e-6, "native={native}: {error} V");
+        println!("PASS dielectric on metal native={native}: error={error:.3e} V");
     }
     Ok(())
 }

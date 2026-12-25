@@ -91,14 +91,10 @@ impl Poisson {
             return Err("SHADER_F64 unavailable".into());
         }
         let kernels = Kernels::new(gpu)?;
-        let mut dims = vec![grid.dims];
-        while dims.last().unwrap().iter().any(|&n| n > 4) {
-            dims.push(
-                dims.last()
-                    .unwrap()
-                    .map(|n| if n <= 2 { n } else { n / 2 + 1 }),
-            );
-        }
+        let dims = crate::mg::hierarchy(
+            grid,
+            (gpu.device.limits().max_storage_buffer_binding_size / 108) as usize,
+        );
         let mut matrix: Vec<f32> = fine.axes.iter().map(|&v| v as f32).collect();
         matrix.extend(mask.iter().enumerate().map(|(i, &m)| {
             if m {
@@ -337,8 +333,7 @@ impl Poisson {
         if scale == 0.0 {
             scale = (0..3)
                 .map(|a| self.fine.axes[self.fine.offsets[a] as usize + 1])
-                .sum::<f64>()
-                .max(1.0 / self.fine.normalization);
+                .sum();
         }
         let mut absolute = self.physical_residual(gpu, &host_x, &normalized, &mut cpu_rhs)?;
         let mut history = Vec::new();

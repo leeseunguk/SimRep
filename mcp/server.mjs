@@ -267,6 +267,9 @@ function runProgram(bin, argv) {
       }
       child.kill('SIGKILL')
     }
+    // Decode across chunks: a character can be split between two of them.
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
     child.stdout.on('data', (chunk) => {
       out += chunk
       if (out.length > STDOUT_CAP) {
@@ -1007,7 +1010,7 @@ async function summarizeCsv(abs, maxRows, sampleN) {
     if (!columns) {
       columns = cells
       reasonIndex = columns.indexOf('reason')
-      numeric.push(...columns.map(() => ({ count: 0, min: Infinity, max: -Infinity, sum: 0, sumsq: 0, numeric: true })))
+      numeric.push(...columns.map(() => ({ count: 0, min: Infinity, max: -Infinity, mean: 0, m2: 0, numeric: true })))
       continue
     }
     if (rows >= maxRows) {
@@ -1027,8 +1030,10 @@ async function summarizeCsv(abs, maxRows, sampleN) {
       stat.count += 1
       stat.min = Math.min(stat.min, value)
       stat.max = Math.max(stat.max, value)
-      stat.sum += value
-      stat.sumsq += value * value
+      // Welford: a sum of squares loses a spread that is small against the mean (ns on a 40 us flight).
+      const delta = value - stat.mean
+      stat.mean += delta / stat.count
+      stat.m2 += delta * (value - stat.mean)
     })
     if (reasonIndex >= 0 && cells[reasonIndex]) {
       reasons.set(cells[reasonIndex], (reasons.get(cells[reasonIndex]) ?? 0) + 1)
@@ -1040,13 +1045,12 @@ async function summarizeCsv(abs, maxRows, sampleN) {
   columns.forEach((name, i) => {
     const stat = numeric[i]
     if (!stat.numeric || stat.count === 0) return
-    const mean = stat.sum / stat.count
     numericOut[name] = {
       count: stat.count,
       min: stat.min,
       max: stat.max,
-      mean,
-      std: Math.sqrt(Math.max(0, stat.sumsq / stat.count - mean * mean)),
+      mean: stat.mean,
+      std: Math.sqrt(stat.m2 / stat.count),
     }
   })
   const summary = {
@@ -1165,4 +1169,5 @@ rl.on('line', (line) => {
     if (msg?.id !== undefined && msg.id !== null) failure(msg.id, -32603, String(error?.message ?? error))
   })
 })
-rl.on('close', () => process.exit(0))
+// The simulator runs in its own process group: it would outlive this server.
+rl.on('close', shutdown)

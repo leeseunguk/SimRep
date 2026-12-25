@@ -4,7 +4,10 @@
 //! Writes go to a temporary sibling first and are then renamed over the target, so a crash never
 //! leaves a half-written project.
 
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tauri::{AppHandle, Manager};
 
 use crate::pa::PaError;
@@ -17,12 +20,27 @@ pub async fn read_text(path: String) -> Result<String, PaError> {
 }
 
 fn write_atomic(path: String, contents: impl AsRef<[u8]>) -> Result<(), PaError> {
+    // Unique per write: two writes of one file at a time must not share a temporary.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = PathBuf::from(path);
     let mut tmp = path.clone().into_os_string();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    tmp.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents.as_ref())?;
+        // On disk before it replaces the old file (power loss).
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(result?)
 }
 
 #[tauri::command]
@@ -87,4 +105,43 @@ pub fn recovery_path(app: AppHandle) -> Result<String, PaError> {
         .map_err(|e| PaError::new("unexpected", e.to_string()))?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join("recovery.simrep").display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two saves of one file at a time (Ctrl+S twice, an autosave during a save): each succeeds and
+    /// the file is one of them whole, with nothing left beside it.
+    #[test]
+    fn concurrent_writes_of_one_file_never_mix() {
+        let dir = std::env::temp_dir().join(format!("simrep-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lens.simrep");
+        let name = path.display().to_string();
+        for _ in 0..20 {
+            std::thread::scope(|s| {
+                for fill in *b"abcd" {
+                    let name = name.clone();
+                    let size = 200_000 + usize::from(fill) * 1000;
+                    s.spawn(move || write_atomic(name, vec![fill; size]).unwrap());
+                }
+            });
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), 200_000 + usize::from(bytes[0]) * 1000);
+            assert!(bytes.iter().all(|b| *b == bytes[0]));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("simrep-atomic-fail-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lens.simrep/occupied")).unwrap();
+        let path = dir.join("lens.simrep").display().to_string();
+        assert!(write_atomic(path, b"{}").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -55,8 +55,33 @@ Known electrode columns are eliminated only in the correction operator.
 ## Coarsening electrodes without losing constraints
 
 Each axis selects indices 0, 2, 4, ... and always includes the last endpoint.
-Axes of length 1 or 2 stop shrinking. Thus even, odd, and non-cubic dimensions
-work without padding or moving the fine-grid boundaries.
+Even, odd, and non-cubic dimensions work without padding or moving the
+fine-grid boundaries.
+
+Point smoothing removes oscillations only along strongly coupled axes, so the
+hierarchy follows the coupling (`mg::hierarchy`, shared with the GPU):
+
+- An axis whose spacing is at least 2.5 times the closest active spacing keeps
+  all its nodes until the others have caught up (semi-coarsening). Spacings
+  double nominally per halving.
+- While an axis waits this way, an axis of even length selects
+  `0, 2, ..., n-4, n-1`. A final interval of one fine cell repeated on every
+  level would stay strongly coupled and hide the same oscillations locally.
+- An axis that reached two nodes is merged into one node (a constant along
+  the axis) when the hierarchy has to continue. Left at two nodes, it would
+  dominate every later diagonal.
+
+Grids with comparable spacings and lengths see none of these rules and keep
+the plain hierarchy. Semi-coarsened levels hold up to four times more nodes.
+Cycles to the default `1e-10` for plates across x, before and after:
+
+| Grid | Before | After |
+|---|---:|---:|
+| [200,2,1], h=1 | 1005 | 12 |
+| [201,201,2], h=1 | 1038 | 15 |
+| [100,100,1], dy=0.01 | not converged in 1200 | 10 |
+| [513,513,1], h=1 | 8 | 8 |
+| [97,97,97], h=1 | 8 | 8 |
 
 Prolongation `P` is tensor-product linear interpolation in the parent grid's
 index coordinates, with **zero correction at every fine electrode**.
@@ -76,7 +101,8 @@ basis column to reduce every row's damping. A three-sweep Chebyshev polynomial
 damps the upper spectral band; the bottom solve uses stationary Jacobi.
 Jacobi avoids unsafe
 concurrent in-place updates and remains valid when coarse couplings are not
-red-black. Coarsening continues until every axis is at most four nodes, so
+red-black. Coarsening continues until every axis is at most four nodes and
+no axis is still waiting, so
 skinny grids cannot stop with a long unresolved axis merely because their
 total node count is small. This coarsest grid (at most 64 nodes) gets 80 sweeps. Empty basis
 columns have zero diagonal and are skipped. If only a few free nodes remain,
@@ -103,7 +129,9 @@ voltage to reduce gauge-related cancellation.
 
 The relative norm divides by the infinity norm of the gauge-shifted reduced
 Dirichlet RHS: `b_i = sum(fixed neighbors j) c_ij*(V_j - V_first)`.
-When this RHS is zero, a unit-voltage stencil scale is used. The criterion is
+When this RHS is zero, a unit-voltage stencil scale is used, which follows the
+length unit like every other coefficient. Overflowing or NaN fields are errors.
+The criterion is
 `absolute <= absolute_tolerance + relative_tolerance * scale`. A residual
 tolerance is not a bound on the continuous-geometry error.
 

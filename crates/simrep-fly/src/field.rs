@@ -273,6 +273,26 @@ impl GridField {
         (0..3).all(|a| dims[a] == 1 || (0.0..=(dims[a] - 1) as f64).contains(&(q[a] / h[a])))
     }
 
+    /// Fraction at which a segment starting inside this convex (mirror
+    /// expanded) domain leaves it.
+    pub(crate) fn exit(&self, from: Vector, to: Vector) -> Option<f64> {
+        if self.contains(to) {
+            return None;
+        }
+        let (mut low, mut high) = (0.0, 1.0);
+        loop {
+            let mid = 0.5 * (low + high);
+            if mid <= low || mid >= high {
+                return Some(low);
+            }
+            if self.contains(std::array::from_fn(|a| from[a] + mid * (to[a] - from[a]))) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+    }
+
     /// Ideal wire grids retain Dirichlet field values but do not absorb ions.
     /// Face order: xmin, xmax, ymin, ymax, zmin, zmax.
     pub fn with_transparent_faces(mut self, faces: [bool; 6]) -> Self {

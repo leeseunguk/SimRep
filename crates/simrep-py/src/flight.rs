@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs::File, io::BufReader, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use numpy::{
     IntoPyArray, PyArray2, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
@@ -71,6 +71,8 @@ struct Settings {
     nearest_node_collisions: bool,
     cuts: Option<String>,
     cuts_json: Option<serde_json::Value>,
+    /// File name of the PA, for diagnostics.
+    pa_path: Option<String>,
     surface_collisions: Option<String>,
     surface_backend: String,
     surface_sdf_resolution_divisor: u32,
@@ -137,6 +139,7 @@ impl Default for Settings {
             nearest_node_collisions: false,
             cuts: None,
             cuts_json: None,
+            pa_path: None,
             surface_collisions: None,
             surface_backend: "exact".into(),
             surface_sdf_resolution_divisor: 2,
@@ -383,6 +386,9 @@ fn magnetic(s: &Settings) -> Result<MagneticField> {
             if modifiers && let Some((axis, start, end)) = pa.angular_sector {
                 field = field.with_angular_sector(axis, start, end)?;
             }
+            if modifiers {
+                field = crate::physics_cmd::with_material_sidecar(field, &pa.path)?;
+            }
             Ok(field)
         };
     for pa in &s.magnetic_pas {
@@ -390,13 +396,11 @@ fn magnetic(s: &Settings) -> Result<MagneticField> {
     }
     for path in &s.magnetic_pa {
         let f = simrep_io::read_pa(path)?;
-        b.arrays.push(MagneticPa::placed(
-            f.array,
-            f.ng as f64,
-            s.origin_mm,
-            s.axes,
-            s.scale,
-            s.bounds,
+        let field =
+            MagneticPa::placed(f.array, f.ng as f64, s.origin_mm, s.axes, s.scale, s.bounds)?;
+        b.arrays.push(crate::physics_cmd::with_material_sidecar(
+            field,
+            std::path::Path::new(path),
         )?);
     }
     if let Some(pa) = &s.magnetic_support {
@@ -503,6 +507,14 @@ pub fn fly<'py>(
         if indices.last().is_some_and(|&i| i >= particles.len()) || indices.windows(2).any(|w| w[0] >= w[1]) {
             return Err("trajectory_indices must be ordered unique zero-based particle indices".into());
         }
+        let pa_name = s.pa_path.as_deref().unwrap_or("the PA");
+        let explicit = s.cuts.as_ref().map(std::fs::read).transpose()?;
+        if let Some(sidecar) = &explicit {
+            simrep_gem::check_cuts_sidecar(&mut serde_json::Deserializer::from_slice(sidecar), s.cuts.as_ref().unwrap(), &file, pa_name)?;
+        }
+        if let Some(sidecar) = &s.cuts_json {
+            simrep_gem::check_cuts_sidecar(sidecar, "in-memory cuts", &file, pa_name)?;
+        }
         let reconstruct = if s.global_cubic { Reconstruction::GlobalCubic } else { Reconstruction::BoundaryAware };
         let mut expressions = Vec::new();
         for (number, source) in &s.voltage_expr {
@@ -513,8 +525,8 @@ pub fn fly<'py>(
         if s.nearest_node_collisions { grid = grid.with_nearest_node_collisions(); }
         let plane = s.plane.map(|p| ([p[0],p[1],p[2]],p[3]));
         let mut field = InstanceField::new(grid, s.origin_mm, s.axes, s.scale, s.bounds, plane)?.with_voltage_expressions(expressions)?;
-        if let Some(path) = &s.cuts {
-            let surface = SurfaceModel::from_reader(BufReader::new(File::open(path)?))?
+        if let (Some(path), Some(sidecar)) = (&s.cuts, &explicit) {
+            let surface = SurfaceModel::from_reader(sidecar.as_slice())?
                 .with_tolerance(s.tolerance.unwrap_or(1e-12) / s.scale)?;
             let surface = if s.surface_collisions.as_deref() == Some("insulators") { surface.select_collision_only(true) } else { surface };
             field = if s.surface_collisions.is_some() { field.with_collision_surface(Arc::new(surface))? } else { field.with_surface(Arc::new(surface))? };
@@ -885,4 +897,26 @@ fn result_arrays<'py>(
         })
         .collect::<PyResult<_>>()?;
     Ok((dict, trajectories, report))
+}
+
+/// Refuse a sibling sidecar of another geometry, as `simrep fly` does.
+#[pyfunction]
+pub fn check_cuts(pa: &str, cuts: &str) -> PyResult<()> {
+    let sidecar = std::fs::read(cuts).map_err(error)?;
+    simrep_gem::check_cuts_sidecar(
+        &mut serde_json::Deserializer::from_slice(&sidecar),
+        cuts,
+        &simrep_io::read_pa(pa).map_err(error)?,
+        pa,
+    )
+    .map_err(error)
+}
+
+/// Write UTF-8 text, replacing an existing file only once it is complete.
+#[pyfunction]
+pub fn write_text(path: &str, text: &str) -> PyResult<()> {
+    simrep_io::replace_file(path, |writer| {
+        std::io::Write::write_all(writer, text.as_bytes())
+    })
+    .map_err(error)
 }

@@ -464,9 +464,29 @@ pub fn run(mut options: FlyOptions) -> GpuResult<()> {
     if options
         .trajectories
         .as_ref()
-        .is_some_and(|p| Some(p) == options.output.as_ref())
+        .zip(options.output.as_ref())
+        .is_some_and(|(a, b)| flight_shards::same_file(a, b))
     {
         return Err("--trajectories must differ from --output".into());
+    }
+    let metadata_path = options.output.as_deref().map(flight_shards::sidecar);
+    for output in [&options.output, &options.trajectories, &metadata_path]
+        .into_iter()
+        .flatten()
+    {
+        if [&options.pa, &options.cuts, &options.run_file]
+            .into_iter()
+            .flatten()
+            .chain([&options.particles])
+            .chain(&options.bfield_map)
+            .any(|input| flight_shards::same_file(input, output))
+        {
+            return Err(format!(
+                "flight output {} must not overwrite an input",
+                output.display()
+            )
+            .into());
+        }
     }
     let identity = serde_json::to_value(&options)?;
     let adaptive_manifest = if let Some(path) = options.pa.as_ref().filter(|p| {
@@ -664,10 +684,17 @@ pub fn run(mut options: FlyOptions) -> GpuResult<()> {
     let surface = cuts_path
         .as_ref()
         .map(|path| -> GpuResult<SurfaceModel> {
-            Ok(
-                SurfaceModel::from_reader(BufReader::new(File::open(path)?))?
-                    .with_tolerance(options.tolerance.unwrap_or(1e-12) / options.scale)?,
-            )
+            let sidecar = std::fs::read(path)?;
+            if let Some(pa) = &options.pa {
+                simrep_gem::check_cuts_sidecar(
+                    &mut serde_json::Deserializer::from_slice(&sidecar),
+                    &path.display().to_string(),
+                    &simrep_io::read_pa(pa)?,
+                    &pa.display().to_string(),
+                )?;
+            }
+            Ok(SurfaceModel::from_reader(sidecar.as_slice())?
+                .with_tolerance(options.tolerance.unwrap_or(1e-12) / options.scale)?)
         })
         .transpose()?
         .map(|surface| {
@@ -1549,6 +1576,10 @@ pub fn run(mut options: FlyOptions) -> GpuResult<()> {
             0
         };
     if completed != particles.len() {
+        // The CSV above replaced any earlier one; its sidecar no longer applies.
+        if let Some(path) = &options.output {
+            flight_shards::remove_stale_metadata(path)?;
+        }
         crate::json::set_summary(summary);
         return Err(format!(
             "{} particles did not reach an allowed termination; inspect CSV reasons",

@@ -34,6 +34,17 @@ fn build(
 }
 
 fn compare(label: &str, sdf: &SdfVolumes, segments: &[(Vector, Vector)]) {
+    compare_within(label, sdf, segments, 0.0);
+}
+
+/// `localization_mm`: the entry is bisected only to 1e-3 of the surface
+/// tolerance, so CPU and GPU may stop at different points within it.
+fn compare_within(
+    label: &str,
+    sdf: &SdfVolumes,
+    segments: &[(Vector, Vector)],
+    localization_mm: f64,
+) {
     let cpu: Vec<_> = segments.iter().map(|&(a, b)| sdf.first_hit(a, b)).collect();
     for precision in [Precision::Precise, Precision::Preview] {
         let gpu = GpuSdf::new(sdf, precision).unwrap();
@@ -58,7 +69,8 @@ fn compare(label: &str, sdf: &SdfVolumes, segments: &[(Vector, Vector)]) {
                     .sqrt();
                 max_dt = max_dt.max((a - b).abs());
                 max_mm = max_mm.max((a - b).abs() * length);
-                let tolerance = if gpu.has_f64() { 1e-9 } else { 1e-3 };
+                let arithmetic: f64 = if gpu.has_f64() { 1e-9 } else { 1e-3 };
+                let tolerance = arithmetic.max(localization_mm / length);
                 assert!(
                     (a - b).abs() <= tolerance,
                     "{label} segment {i}: CPU={a:.17e} GPU={b:.17e} tolerance={tolerance}"
@@ -143,7 +155,12 @@ fn gpu_sdf_reference_agreement() {
         1.0,
         0.1,
     );
-    compare("narrow_crossing", &narrow, &[([0.0; 3], [1.0, 1.0, 0.0])]);
+    compare_within(
+        "narrow_crossing",
+        &narrow,
+        &[([0.0; 3], [1.0, 1.0, 0.0])],
+        0.1 * 1e-3,
+    );
     let grazing = build(
         Arc::new(Sdf::Sphere {
             center: [0.0; 3],

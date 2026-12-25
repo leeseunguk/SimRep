@@ -1,4 +1,8 @@
-use std::{fs::File, io::BufReader, path::PathBuf};
+use std::{
+    fs::File,
+    io::BufReader,
+    path::{Path, PathBuf},
+};
 
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -147,6 +151,24 @@ pub enum CoilRun {
         turns: usize,
     },
 }
+/// Attach the solid cells recorded by `refine --magnetic-material`.
+pub fn with_material_sidecar(field: MagneticPa, path: &Path) -> GpuResult<MagneticPa> {
+    let sidecar = path.with_extension("mag.json");
+    if !sidecar.is_file() {
+        return Ok(field);
+    }
+    let header: MagneticFieldFile = serde_json::from_reader(BufReader::new(File::open(sidecar)?))?;
+    if header.version != 1
+        || header.formulation != Formulation::Scalar
+        || header.components.is_some()
+    {
+        return Err(
+            "vector-potential PA requires --magnetic-vector-potential with its version 1 sidecar"
+                .into(),
+        );
+    }
+    Ok(field.with_material_cells(header.solid_cells)?)
+}
 impl PhysicsOptions {
     pub fn prepare(
         &self,
@@ -242,18 +264,7 @@ impl PhysicsOptions {
             if let Some((axis, start, end)) = pa.angular_sector {
                 field = field.with_angular_sector(axis, start, end)?;
             }
-            let sidecar = pa.path.with_extension("mag.json");
-            if sidecar.is_file() {
-                let header: MagneticFieldFile =
-                    serde_json::from_reader(BufReader::new(File::open(sidecar)?))?;
-                if header.version != 1
-                    || header.formulation != Formulation::Scalar
-                    || header.components.is_some()
-                {
-                    return Err("vector-potential PA requires --magnetic-vector-potential with its version 1 sidecar".into());
-                }
-                field = field.with_material_cells(header.solid_cells)?;
-            }
+            field = with_material_sidecar(field, &pa.path)?;
             magnetic.arrays.push(field);
         }
         let collision = match self.collision {

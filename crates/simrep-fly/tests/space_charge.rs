@@ -521,3 +521,211 @@ fn a_large_birth_timestamp_does_not_bias_coupled_free_drift() {
         assert!((r.results[0].tof_us - 1.0).abs() < 1e-12);
     }
 }
+
+#[test]
+fn staggered_births_all_reach_their_own_time_limit() {
+    // Free ions: the result is exactly the birth position plus v*duration.
+    // The remaining time of one ion can round to a value below the global
+    // clock's resolution; that must end the flight, not abort the ensemble.
+    for i in 1..40 {
+        for j in 1..40 {
+            let (birth, duration) = (f64::from(i) * 0.1, f64::from(j) * 0.1);
+            let particles = [
+                particle([0.0; 3], [1.0, 0.0, 0.0], 0.0),
+                particle([0.0, 5.0, 0.0], [1.0, 0.0, 0.0], birth),
+            ];
+            let o = options(10.0, duration, ChargeMode::Factor(0.0));
+            let report = fly_ensemble(&zero(), &particles, &o, &mut point())
+                .unwrap_or_else(|e| panic!("birth {birth}, duration {duration}: {e}"));
+            for r in report.results {
+                assert_eq!(r.splat_reason, SplatReason::TimeLimit);
+                assert!((r.tof_us - duration).abs() < 1e-14);
+                assert!((r.final_state.position_mm[0] - duration).abs() < 1e-13);
+            }
+        }
+    }
+}
+
+struct Step(f64);
+impl Field for Step {
+    fn sample(&self, _: [f64; 3], t: f64) -> FieldSample {
+        FieldSample {
+            electric_v_per_mm: [if t >= self.0 { 1.0 } else { 0.0 }, 0.0, 0.0],
+            ..Default::default()
+        }
+    }
+    fn status(&self, _: [f64; 3]) -> Option<SplatReason> {
+        None
+    }
+    fn intersection(&self, _: [f64; 3], _: [f64; 3]) -> Option<(f64, SplatReason)> {
+        None
+    }
+    fn next_time_event(&self, t: f64) -> Option<f64> {
+        (t < self.0).then_some(self.0)
+    }
+}
+
+#[test]
+fn field_edges_between_clock_ticks_do_not_abort_the_ensemble() {
+    // Force switched on at an absolute time: v = a*(t_end-edge).
+    for birth in [-12345.6, -1000.1, -100.0, -33.3, -7.1] {
+        for i in 0..60 {
+            let edge = f64::from(i) * 0.01;
+            let p = [particle([0.0; 3], [0.0; 3], birth)];
+            let o = options(10.0, 1.0 - birth, ChargeMode::Factor(0.0));
+            let r = fly_ensemble(&Step(edge), &p, &o, &mut point())
+                .unwrap_or_else(|e| panic!("birth {birth}, edge {edge}: {e}"));
+            let v = r.results[0].final_state.velocity_mm_per_us[0];
+            assert!((v / ELECTRIC_ACCELERATION - (1.0 - edge)).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn ensemble_turning_step_detects_the_first_plane_crossing() {
+    // x(t) = 0.75 - 2t + t²: crosses zero at t=0.5 and again at t=1.5.
+    let field = AnalyticField(|_, _| FieldSample {
+        electric_v_per_mm: [2.0 / ELECTRIC_ACCELERATION, 0.0, 0.0],
+        ..Default::default()
+    });
+    let mut o = options(2.0, 2.0, ChargeMode::Factor(0.0));
+    o.flight.stop_plane = Some(StopPlane {
+        axis: 0,
+        coordinate_mm: 0.0,
+    });
+    let p = [particle([0.75, 0.0, 0.0], [-2.0, 0.0, 0.0], 0.0)];
+    let r = fly_ensemble(&field, &p, &o, &mut point()).unwrap();
+    assert_eq!(r.results[0].splat_reason, SplatReason::StopPlane);
+    assert!(
+        (r.results[0].tof_us - 0.5).abs() < 1e-8,
+        "{:?}",
+        r.results[0]
+    );
+}
+
+#[test]
+fn sheet_field_is_uniform_up_to_conductors_of_any_thickness() {
+    // Charge sheet midway between grounded plates: E = sigma/(2 epsilon_0).
+    let expected = -1e-15 / (2.0 * EPSILON_0_F_PER_MM);
+    for axis in 0..3 {
+        for thick in [1usize, 2, 3] {
+            let mut dims = [5; 3];
+            dims[axis] = 15 + 2 * thick;
+            let grid = Grid {
+                dims,
+                spacing: [1.0; 3],
+                geometry: Geometry::Planar,
+            };
+            let at = |i: usize| [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])][axis];
+            let fixed = (0..dims.iter().product())
+                .map(|i| at(i) < thick || at(i) >= dims[axis] - thick)
+                .collect();
+            let mut origin = [0.0; 3];
+            origin[axis] = 1.0 - thick as f64;
+            let mut mesh = PicMesh::new(
+                grid,
+                origin,
+                fixed,
+                Options {
+                    relative_tolerance: 1e-11,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            let place = |x: f64, y: f64, z: f64| {
+                let mut p = [y, z, 0.0];
+                p[2] = p[axis];
+                p[axis] = x;
+                p
+            };
+            let mut positions = Vec::new();
+            let mut charges = Vec::new();
+            for y in 0..5 {
+                for z in 0..5 {
+                    let w = |k| if k == 0 || k == 4 { 0.5 } else { 1.0 };
+                    positions.push(place(8.0, y as f64, z as f64));
+                    charges.push(1e-15 * w(y) * w(z));
+                }
+            }
+            let probes = [0.0, 0.25, 0.5, 1.0, 2.0, 6.0];
+            for x in probes {
+                positions.push(place(x, 2.0, 2.0));
+                positions.push(place(16.0 - x, 2.0, 2.0));
+                charges.extend([0.0; 2]);
+            }
+            let e = mesh
+                .field(&positions, &charges, &vec![1.0; positions.len()])
+                .unwrap();
+            for (x, pair) in probes.iter().zip(e[25..].chunks(2)) {
+                for (actual, target) in [(pair[0], expected), (pair[1], -expected)] {
+                    assert!(
+                        (actual[axis] / target - 1.0).abs() < 1e-8,
+                        "axis {axis}, {thick} nodes, {x} mm from wall: {actual:?} vs {target}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn uniform_cylinder_deposit_and_field_are_exact_at_the_axis() {
+    // Uniform rho in rings: E_r = rho*r/(2 epsilon_0), also in annular meshes.
+    const RINGS: usize = 400;
+    let (rho, h) = (1e-15, 0.25);
+    for radial_origin in [0.0, 0.5] {
+        let grid = Grid {
+            dims: [9, 5, 1],
+            spacing: [h, 1.0, 1.0],
+            geometry: Geometry::Cylindrical { radial_origin },
+        };
+        let fixed = (0..45)
+            .map(|i| i % 9 == 8 || radial_origin > 0.0 && i % 9 == 0)
+            .collect();
+        let mut mesh = PicMesh::new(
+            grid,
+            [0.0; 3],
+            fixed,
+            Options {
+                relative_tolerance: 1e-11,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let mut positions = Vec::new();
+        let mut charges = Vec::new();
+        for z in 0..5 {
+            for k in 0..8 * RINGS {
+                let r = radial_origin + (k as f64 + 0.5) * h / RINGS as f64;
+                let length = if z == 0 || z == 4 { 0.5 } else { 1.0 };
+                positions.push([r, 0.0, z as f64]);
+                charges.push(rho * 2.0 * std::f64::consts::PI * r * h / RINGS as f64 * length);
+            }
+        }
+        let density = mesh.deposit(&positions, &charges).unwrap();
+        for (i, value) in density.iter().enumerate() {
+            let interior = i % 9 != 8 && (radial_origin == 0.0 || i % 9 != 0);
+            if interior {
+                assert!(
+                    (value / rho - 1.0).abs() < 1e-5,
+                    "origin {radial_origin}, node {i}: {}",
+                    value / rho
+                );
+            }
+        }
+        if radial_origin == 0.0 {
+            let start = positions.len();
+            for r in [0.125, 0.25, 0.5, 1.0, 1.6] {
+                positions.push([r, 0.0, 2.0]);
+                charges.push(0.0);
+            }
+            let e = mesh
+                .field(&positions, &charges, &vec![1.0; positions.len()])
+                .unwrap();
+            for (p, e) in positions[start..].iter().zip(&e[start..]) {
+                let exact = rho * p[0] / (2.0 * EPSILON_0_F_PER_MM);
+                assert!((e[0] / exact - 1.0).abs() < 1e-5, "{p:?}: {e:?} vs {exact}");
+            }
+        }
+    }
+}

@@ -448,3 +448,46 @@ fn turning_step_detects_first_crossing_of_an_axis_plane() {
         assert!((result.tof_us - 0.5).abs() < 1e-10);
     }
 }
+
+#[test]
+fn voltage_edge_between_clock_ticks_is_not_a_step_underflow() {
+    struct Edge(f64);
+    impl Field for Edge {
+        fn sample(&self, _: [f64; 3], t: f64) -> FieldSample {
+            FieldSample {
+                electric_v_per_mm: [if t >= self.0 { 1.0 } else { 0.0 }, 0.0, 0.0],
+                ..Default::default()
+            }
+        }
+        fn status(&self, _: [f64; 3]) -> Option<SplatReason> {
+            None
+        }
+        fn intersection(&self, _: [f64; 3], _: [f64; 3]) -> Option<(f64, SplatReason)> {
+            None
+        }
+        fn next_time_event(&self, t: f64) -> Option<f64> {
+            (t < self.0).then_some(self.0)
+        }
+    }
+    let mut worst = 0;
+    for birth in [-12345.6, -1000.1, -100.0, -33.3, -7.1] {
+        for i in 0..60 {
+            let edge = f64::from(i) * 0.01;
+            let ion = Particle::new(1.0, 1.0, [0.0; 3], [0.0; 3], birth).unwrap();
+            let options = FlightOptions {
+                duration_us: 1.0 - birth,
+                ..Default::default()
+            };
+            let r = fly(&Edge(edge), &ion, &options).unwrap();
+            assert_eq!(
+                r.splat_reason,
+                SplatReason::TimeLimit,
+                "birth {birth}, edge {edge}: {r:?}"
+            );
+            let v = r.final_state.velocity_mm_per_us[0] / ELECTRIC_ACCELERATION;
+            assert!((v - (1.0 - edge)).abs() < 1e-11);
+            worst = worst.max(r.accepted_steps);
+        }
+    }
+    assert!(worst < 100, "{worst} steps");
+}

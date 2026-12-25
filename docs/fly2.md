@@ -60,7 +60,10 @@ unbounded `arithmetic_sequence`/`line_sequence`, `sequence`,
 and custom `distribution(function)` values. Distribution objects provide
 `:iterator()`. Standard beams accept scalar position coordinates, vector
 position/direction, azimuth/elevation, pupil/window points, speed or velocity,
-TOB, mass, charge, KE, CWF and color.
+TOB, mass, charge, KE, CWF and color. As in SIMION, `velocity` overrides every
+other direction, and `velocity` or `speed` overrides `ke`. Contradictory keys are
+errors: `position` with `x`/`y`/`z`, `direction` with `az`/`el`, `pupil` with
+`window`, and `pupil` or `window` with `az`/`el`/`direction`.
 
 FLY2 colors use SIMION's 16-entry palette (integer conversion and modulo 16).
 Speed/velocity conversion uses SIMION's 2010 CODATA constants rather than

@@ -14,6 +14,96 @@ fn main() -> GpuResult<()> {
         check(&gpu)?;
         check_sdf(&gpu)?;
         check_stagnation(&gpu)?;
+        check_equal_voltage_length_unit(&gpu)?;
+        check_stiff_grids(&gpu)?;
+    }
+    Ok(())
+}
+
+/// Plates across a weakly coupled axis: the exact discrete field is linear.
+/// The CPU counterpart is `stiff_grids_converge_within_the_default_cycle_budget`.
+fn check_stiff_grids(gpu: &Gpu) -> GpuResult<()> {
+    for (dims, spacing) in [
+        ([200, 2, 1], [1.0; 3]),
+        ([201, 201, 2], [1.0; 3]),
+        ([100, 100, 1], [1.0, 0.01, 1.0]),
+        ([40, 40, 40], [1.0, 1.0, 0.1]),
+    ] {
+        let grid = Grid {
+            dims,
+            spacing,
+            geometry: Geometry::Planar,
+        };
+        let count = dims.iter().product();
+        let n = dims[0];
+        let fixed: Vec<_> = (0..count).map(|i| i % n == 0 || i % n == n - 1).collect();
+        for native in [false, true] {
+            if native && !gpu.has_f64() {
+                continue;
+            }
+            let mut values: Vec<_> = (0..count)
+                .map(|i| f64::from(i % n == n - 1) * 100.0)
+                .collect();
+            let report =
+                gpu.solve_with_precision(&mut values, &fixed, grid, Options::default(), native)?;
+            assert!(report.converged, "{dims:?}: {:?}", report.failure_reason);
+            let error = (0..count)
+                .map(|i| (values[i] - 100.0 * (i % n) as f64 / (n - 1) as f64).abs())
+                .fold(0.0, f64::max);
+            assert!(error < 1e-3, "{dims:?} native={native}: {error} V");
+            println!(
+                "PASS stiff {dims:?} {spacing:?} native={native}: {} cycles, error={error:.3e} V",
+                report.iterations
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The CPU counterpart is `convergence_guards.rs`: with every conductor at
+/// 100 V, a converged tolerance must bound the error in any length unit.
+fn check_equal_voltage_length_unit(gpu: &Gpu) -> GpuResult<()> {
+    let n = 129;
+    let fixed: Vec<_> = (0..n * 9).map(|i| i % n == 0 || i % n == n - 1).collect();
+    let initial: Vec<_> = fixed.iter().map(|&f| f64::from(f) * 100.0).collect();
+    let options = Options {
+        relative_tolerance: 1e-6,
+        ..Default::default()
+    };
+    let bound = 1e-6 * 4.0 * 128.0_f64.powi(2) / 8.0;
+    for h in [1.0, 128.0] {
+        let grid = Grid {
+            dims: [n, 9, 1],
+            spacing: [h; 3],
+            geometry: Geometry::Planar,
+        };
+        for native in [false, true] {
+            if native && !gpu.has_f64() {
+                continue;
+            }
+            for poisson in [false, true] {
+                let mut values = initial.clone();
+                let report = if poisson {
+                    let source = vec![0.0; n * 9];
+                    gpu.solve_poisson_with_precision(
+                        &mut values,
+                        &fixed,
+                        &source,
+                        grid,
+                        options,
+                        native,
+                    )?
+                } else {
+                    gpu.solve_with_precision(&mut values, &fixed, grid, options, native)?
+                };
+                assert!(report.converged);
+                let error = values
+                    .iter()
+                    .fold(0.0, |e, v| f64::max(e, (v - 100.0).abs()));
+                println!("equal plates h={h} native={native} poisson={poisson}: error={error:.3e}");
+                assert!(error <= bound, "{error} V > {bound} V");
+            }
+        }
     }
     Ok(())
 }

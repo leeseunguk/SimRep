@@ -315,6 +315,9 @@ fn run(cli: Cli) -> GpuResult<()> {
             let gem = simrep_gem::read_gem(&input)?;
             let result = gem.rasterize()?;
             let output = output.unwrap_or_else(|| input.with_extension("pa#"));
+            if flight_shards::same_file(&input, &output) {
+                return Err("gem2pa output must not overwrite the GEM input".into());
+            }
             simrep_io::write_pa(&output, &result.pa)?;
             result.write_surfaces(&output)?;
             let mut paths = vec![output.clone()];

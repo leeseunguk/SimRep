@@ -4,6 +4,8 @@
 `SignedDistance::distance([x,y,z])` is negative inside an electrode and positive
 outside. Implementations must return finite, continuous, conservative distance
 bounds with Lipschitz constant at most one, in the grid's length unit.
+A steeper field (such as rescaled samples) must report its slope through
+`lipschitz_bound`; cut-cell tracing then shortens its steps accordingly.
 `Sdf` provides spheres, infinite axis-aligned cylinders, boxes, unit-normal
 planes, union/min, intersection/max, difference/max(a,-b), and sampled grids.
 CSG preserves signs and conservative bounds, not exact Euclidean distances.

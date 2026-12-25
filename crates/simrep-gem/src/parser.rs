@@ -327,11 +327,17 @@ impl Parser {
                 lua.including(self.stack.clone());
                 lua.source(text, directory)
             } else {
-                self.expanded_source(&lua.preprocess(text)?, directory)
+                self.expanded_source(&lua.expand(text)?, directory)
             }
         }
         #[cfg(not(feature = "lua"))]
-        self.expanded_source(&crate::lua::preprocess(text)?, directory)
+        {
+            let mut expanded = crate::lua::preprocess(text)?;
+            if crate::compat::enabled(text) {
+                expanded = crate::compat::normalize(&expanded);
+            }
+            self.expanded_source(&expanded, directory)
+        }
     }
 
     pub(crate) fn expanded_source(&mut self, text: &str, directory: &Path) -> Result<Vec<Node>> {
@@ -601,7 +607,8 @@ impl Cursor<'_> {
                 '-' => a - b,
                 '*' => a * b,
                 '/' => a / b,
-                '%' => a.rem_euclid(b),
+                // Lua's remainder has the sign of the divisor.
+                '%' => a - (a / b).floor() * b,
                 '^' => a.powf(b),
                 _ => unreachable!(),
             };

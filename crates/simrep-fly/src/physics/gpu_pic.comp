@@ -30,6 +30,14 @@ double weight(dvec3 u,uvec3 c) {
     dvec3 w=max(dvec3(double(0.0)),dvec3(double(1.0))-abs(u-dvec3(c)));
     return w.x*w.y*(dims().z==1u ? double(1.0) : w.z);
 }
+// Ruyten radial weights: charge conserving and exact for a uniform density.
+double deposit_weight(dvec3 u,uvec3 c,uvec3 cell) {
+    if(!(param[17]>double(0.0))) return weight(u,c);
+    double h=param[4], r=param[18]+u.x*h, a=param[18]+double(cell.x)*h, b=a+h;
+    double w=(b-r)*(double(2.0)*b+double(3.0)*a-r)/(double(2.0)*(b*b-a*a));
+    if(c.x!=cell.x) w=double(1.0)-w;
+    return w*max(double(0.0),double(1.0)-abs(u.y-double(c.y)));
+}
 dvec3 gathered(uint i) {
     dvec3 u=mesh_position(position(i));
     uvec3 lo=lower_node(u);
@@ -70,7 +78,7 @@ void main() {
         uint link=heads[index3(cell)];
         while(link!=0u) {
             uint j=link-1u;
-            charge+=ions[8u*j+3u]*weight(mesh_position(position(j)),c);
+            charge+=ions[8u*j+3u]*deposit_weight(mesh_position(position(j)),c,cell);
             link=links[j];
         }
     }
@@ -98,6 +106,12 @@ void main() {
             && !(param[17]>double(0.0) && param[18]==double(0.0) && a==0u && c.x==0u)) {
             uint lo=c[a]==0u?0u:c[a]-1u;
             uint hi=min(c[a]+1u,d[a]-1u);
+            // A conductor surface uses its vacuum side only.
+            if(fixed[i]!=0u && lo<c[a] && hi>c[a]) {
+                bool below=fixed[i-stride[a]]!=0u, above=fixed[i+stride[a]]!=0u;
+                if(below && !above) lo=c[a];
+                if(above && !below) hi=c[a];
+            }
             e=-(phi[i+(hi-c[a])*stride[a]]-phi[i-(c[a]-lo)*stride[a]])/(double(hi-lo)*spacing()[a]);
         }
         electric[3u*i+a]=e;

@@ -143,15 +143,20 @@ mod tests {
                 simrep_io::PaFile::new(simrep_core::PotentialArray::new(2, 2, 1)),
                 None,
             );
-            let unknown =
-                match crate::export::write_simion(&session, &dir.join("out.pa"), format, &[]) {
-                    Ok(_) => false,
-                    // "pa0" needs a fast-adjust set this array lacks: a coded refusal, not an unknown format.
-                    Err(e) => serde_json::to_value(&e).unwrap()["detail"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("unknown PA format"),
-                };
+            let unknown = match crate::export::write_simion(
+                &session,
+                &dir.join("out.pa"),
+                format,
+                &[],
+                &[],
+            ) {
+                Ok(_) => false,
+                // "pa0" needs a fast-adjust set this array lacks: a coded refusal, not an unknown format.
+                Err(e) => serde_json::to_value(&e).unwrap()["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("unknown PA format"),
+            };
             assert_eq!(unknown, format == "notAnOption", "{format}");
         }
         let _ = std::fs::remove_dir_all(&dir);

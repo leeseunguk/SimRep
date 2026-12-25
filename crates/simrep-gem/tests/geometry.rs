@@ -393,3 +393,335 @@ fn empty_fractional_surfaces_remove_stale_companions() {
     result.write_surfaces(&path).unwrap();
     assert!(!companion.exists());
 }
+
+fn electrode_points(source: &str) -> usize {
+    let source = format!("pa_define(41,41,1,planar,none)\n{source}");
+    let pa = parse_gem(&source)
+        .unwrap_or_else(|e| panic!("{source}: {e}"))
+        .rasterize()
+        .unwrap()
+        .pa;
+    pa.array.electrodes.iter().filter(|&&e| e).count()
+}
+
+/// Every pair was compiled by SIMION 2024 gem2pa and gives the same array there.
+#[test]
+fn space_separated_signed_numbers_are_separate_arguments() {
+    for (compatible, explicit) in [
+        ("circle(20 -5 +25)", "circle(20,-5,25)"),
+        ("circle(20\n-5 ; y\n25)", "circle(20,-5,25)"),
+        ("box(5 6 +20 +8)", "box(5,6,20,8)"),
+        ("circle(20 -5+3 25)", "circle(20,-2,25)"),
+        ("circle(5*4 -5 25)", "circle(20,-5,25)"),
+        // Binary operators, parentheses and tight signs stay subtraction.
+        ("circle(20,20,9 - 2)", "circle(20,20,7)"),
+        ("circle(20,(5 -2),9)", "circle(20,3,9)"),
+        ("circle(20-5 10 5)", "circle(15,10,5)"),
+        ("circle(20,20,sqrt(81) -2)", "circle(20,20,7)"),
+        ("circle(20 -sqrt(25), 25)", "circle(20,-5,25)"),
+        ("circle(20 -(5), 25)", "circle(20,-5,25)"),
+        ("circle(20 -pi, 25)", "circle(20,-3.141592653589793,25)"),
+        ("circle(20 +sqrt(25), 15, 5)", "circle(25,15,5)"),
+    ] {
+        for prefix in ["", "local unused = 1\n", "; ---- old style\n"] {
+            if !cfg!(feature = "lua") && prefix.starts_with("local") {
+                continue;
+            }
+            let points = |shape: &str| {
+                electrode_points(&format!("{prefix}e(1){{fill{{within{{{shape}}}}}}}"))
+            };
+            assert_eq!(points(compatible), points(explicit), "{prefix}{compatible}");
+        }
+    }
+    // A Lua comment disables compatibility mode.
+    assert_eq!(
+        electrode_points("-- modern\ne(1){fill{within{circle(20 -5, 10, 5)}}}"),
+        electrode_points("e(1){fill{within{circle(15, 10, 5)}}}")
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn space_separated_signs_follow_lua_substitutions_and_statements() {
+    for (source, explicit) in [
+        (
+            "e(1){fill{within{circle($(20) $(-5) 25)}}}",
+            "e(1){circle(20,-5,25)}",
+        ),
+        (
+            "local r=20\ne(1){circle(r -5 25)}",
+            "e(1){circle(20,-5,25)}",
+        ),
+        (
+            "local r=1\ne(1){circle($(20) $(-5) 25)}",
+            "e(1){circle(20,-5,25)}",
+        ),
+        // Any '-' touching its operand, but '+' only before a digit.
+        (
+            "local r=5\ne(1){circle(4*r -r, 25)}",
+            "e(1){circle(20,-5,25)}",
+        ),
+        (
+            "local r=5\ne(1){circle(abs(4*r -r), 25)}",
+            "e(1){circle(20,25)}",
+        ),
+        ("local r=5\ne(1){circle(4*r +r, 25)}", "e(1){circle(25,25)}"),
+        (
+            "local r=5\ne(1){circle(4*r - r, 25)}",
+            "e(1){circle(15,25)}",
+        ),
+        (
+            "local r=5\ne(1){shape(function(x,y,z) return x -r < y end)}",
+            "e(1){fill{within_inside{polyline(-1,-6,-1,50,50,50,50,45)}}}",
+        ),
+        // Statements, callbacks, indices and escaped Lua are ordinary Lua.
+        (
+            "local a=20\nlocal r=a -5\ne(1){circle(20,20,r)}",
+            "e(1){circle(20,20,15)}",
+        ),
+        (
+            "local t={3,9}\ne(1){circle(20,20,t[4 -2] -2)}",
+            "e(1){circle(20,20,7)}",
+        ),
+        (
+            "local r=9\ne(1){circle(20,20,$(r -2))}",
+            "e(1){circle(20,20,7)}",
+        ),
+        (
+            "local q=1\ne(1){shape(function(x,y,z) if x -1 > 9 then return x -2 > 9 end return false end)}",
+            "e(1){fill{within{box(11.6,-1,41,41)}}}",
+        ),
+    ] {
+        assert_eq!(
+            electrode_points(source),
+            electrode_points(explicit),
+            "{source}"
+        );
+    }
+}
+
+/// SIMION 2024: ';' comments apply unless a Lua '--' comment disables them.
+#[cfg(feature = "lua")]
+#[test]
+fn semicolon_comments_are_not_executed_in_lua_geometry() {
+    let radius = |r| electrode_points(&format!("e(1){{circle(20,20,{r})}}"));
+    for (source, r) in [
+        ("local r=5\n; r = 10\ne(1){circle(20,20,r)}", 5),
+        ("local r=5; r=7 -- semi\ne(1){circle(20,20,r)}", 5),
+        ("local r=5\ne(1){circle(20,20,r) ; brace } here\n}", 5),
+        ("local r=5 ; \u{b5}m, don't\ne(1){circle(20,20,r)}", 5),
+        ("local s='a;b'\nlocal r=7\ne(1){circle(20,20,r)}", 7),
+        ("# local r=5; r=10\ne(1){circle(20,20,$(r))}", 10),
+        ("-- Lua\nlocal r=5; r = 10\ne(1){circle(20,20,r)}", 10),
+    ] {
+        assert_eq!(electrode_points(source), radius(r), "{source}");
+    }
+}
+
+#[test]
+fn non_ascii_text_outside_comments_is_an_error_not_a_panic() {
+    for source in [
+        "local r = 5\u{b5}\ne(1){circle(20,20,r)}",
+        "e(1){circle(\u{b5},20,5)}",
+        "\u{b5}",
+    ] {
+        let source = format!("pa_define(41,41,1,planar,none)\n{source}");
+        assert!(parse_gem(&source).is_err(), "{source}");
+    }
+}
+
+/// SIMION 2024 gem2pa header: max(100000, largest magnitude + 10000).
+#[test]
+fn high_voltage_geometry_uses_simion_max_voltage_header() {
+    for (command, header) in [
+        ("e(85000)", 100_000.),
+        ("e(95000)", 105_000.),
+        ("e(200000)", 210_000.),
+        ("e(-200000)", 210_000.),
+        ("n(150000)", 160_000.),
+    ] {
+        let source =
+            format!("pa_define(9,9,1,planar,none)\n{command}{{fill{{within{{circle(4,4,2)}}}}}}");
+        let pa = parse_gem(&source).unwrap().rasterize().unwrap().pa;
+        assert_eq!(pa.max_voltage, header, "{command}");
+        let mut bytes = Vec::new();
+        pa.write(&mut bytes).unwrap();
+        assert_eq!(simrep_io::PaFile::read(&bytes[..]).unwrap(), pa);
+    }
+}
+
+/// SIMION 2024 `gem2pa`: spaced signs also separate values inside loops that
+/// generate an argument list, but not in loop headers and conditions.
+#[cfg(feature = "lua")]
+#[test]
+fn space_separated_signs_split_values_of_argument_loops() {
+    for (list, explicit) in [
+        ("for i=1,3 do\ni*9 -2\nend", "9,-2,18,-2,27,-2"),
+        ("for i=1,3 do\ni*9 +2\nend", "9,2,18,2,27,2"),
+        ("for i=1,3 do\n9 4\n3 5\nend", "9,4,3,5,9,4,3,5"),
+        (
+            "for i=1,3 do\nfor j=1,3 -1 do\ni*9*j -j, 2\nend\nend",
+            "9,-1,2,18,-2,2,18,-1,2,36,-2,2,27,-1,2,54,-2,2",
+        ),
+        (
+            "for i=1,3 do\nif i -2 == 0 then\n30 -2\nelseif i -1 == 0 then\ni*8 -1\nelse\n6 -3\nend\nend\n30 5 5 30",
+            "8,-1,30,-2,6,-3,30,5,5,30",
+        ),
+        ("for i=1,4 -1 do\ni*9, i*i*4\nend", "9,4,18,16,27,36"),
+        ("for i=1,3 do\ni*9 - 2, i*i*4\nend", "7,4,16,16,25,36"),
+        ("for i=1,3 do\ni*9\n-2\nend", "9,-2,18,-2,27,-2"),
+        ("for i=1,3 do\n9, 4\n3, 5\nend", "9,4,3,5,9,4,3,5"),
+        (
+            "for i=1,3 do\nlocal k=(i*9 -2)\nk, i*i*4\nend",
+            "7,4,16,16,25,36",
+        ),
+    ] {
+        let points = |list: &str| {
+            electrode_points(&format!("local unused = 1\ne(1){{polyline(\n{list}\n)}}"))
+        };
+        assert_eq!(points(list), points(explicit), "{list}");
+    }
+}
+
+/// Limits measured with SIMION 2024 `gem2pa` ("too many parameters").
+#[test]
+fn extra_parameters_are_errors() {
+    let shape = "{fill{within{box(1,1,5,5)}}}";
+    let mut cases = Vec::new();
+    let list = |n: usize| {
+        (0..n)
+            .map(|i| (i + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for (names, limit) in [
+        (
+            "box box2d centered_box cent_box2d corner_box corn_box2d circle ellipse hyperbola",
+            4,
+        ),
+        (
+            "box3d centered_box3d corn_box3d sphere ellipsoid cylinder half_space",
+            6,
+        ),
+        ("parabola", 3),
+        ("cylinder3d", 7),
+    ] {
+        for name in names.split_whitespace() {
+            for (n, valid) in [(limit, true), (limit + 1, false)] {
+                cases.push((
+                    format!("e(1){{fill{{within{{{name}({})}}}}}}", list(n)),
+                    valid,
+                ));
+            }
+        }
+    }
+    for (names, limit) in [
+        ("scale", 3),
+        ("rotate_x rotate_y rotate_z", 1),
+        (
+            "revolve_xy revolve_yz revolve_zx extrude_xy extrude_yz extrude_zx",
+            2,
+        ),
+    ] {
+        for name in names.split_whitespace() {
+            for (n, valid) in [(limit, true), (limit + 1, false)] {
+                cases.push((
+                    format!(
+                        "e(1){{fill{{within{{{name}({}){{box(1,1,5,5)}}}}}}}}",
+                        list(n)
+                    ),
+                    valid,
+                ));
+            }
+        }
+    }
+    let locate = |args: &str| format!("e(1){{locate({args}){{fill{{within{{box(1,1,5,5)}}}}}}}}");
+    cases.push((locate("1,1,0,1,0,0,0,1,1,1"), true));
+    cases.push((locate("1,1,0,1,0,0,0,1,1,1,1"), false));
+    for (source, valid) in [
+        (format!("e(5){shape}"), true),
+        (format!("e(5,){shape}"), true),
+        (format!("e(5 -2){shape}"), false),
+        (format!("e(5,,){shape}"), false),
+        (format!("n(5,2){shape}"), false),
+        ("e(1){fill(1){within{box(1,1,5,5)}}}".into(), false),
+        ("e(1){fill{within(1){box(1,1,5,5)}}}".into(), false),
+        ("e(1){rotate_fill(90){within{box(1,1,5,5)}}}".into(), true),
+        (
+            "e(1){rotate_fill(90,1){within{box(1,1,5,5)}}}".into(),
+            false,
+        ),
+        ("e(1){fill{within{circle(3,3,2,,)}}}".into(), true),
+        ("e(1){fill{within{circle(3,3,2,,,)}}}".into(), false),
+        ("e(1){fill{within{half_space('-x',5)}}}".into(), true),
+        ("e(1){fill{within{half_space('-x',5,3)}}}".into(), false),
+        // Point lists have no limit.
+        (
+            "e(1){fill{within{polyline(1,1,5,1,5,5,4,6,3,6,2,5,1,4)}}}".into(),
+            true,
+        ),
+    ] {
+        cases.push((source, valid));
+    }
+    for prefix in ["", "local unused = 1\n"] {
+        if !cfg!(feature = "lua") && !prefix.is_empty() {
+            continue;
+        }
+        for (source, valid) in &cases {
+            let text = format!("pa_define(11,11,11,planar)\n{prefix}{source}");
+            if prefix.starts_with("local") && source.contains(",)") {
+                continue; // Omitted arguments are legacy syntax here.
+            }
+            match parse_gem(&text) {
+                Ok(_) => assert!(valid, "accepted {text}"),
+                Err(e) => assert!(
+                    !valid && e.to_string().contains("too many parameters"),
+                    "{text}: {e}"
+                ),
+            }
+        }
+    }
+    let definition = "pa_define(11,11,11,planar,x,electric,100,1,1,1,gu,none";
+    assert!(parse_gem(&format!("{definition})\ne(1){shape}")).is_ok());
+    assert!(parse_gem(&format!("{definition},5)\ne(1){shape}")).is_err());
+}
+
+/// Lua's remainder takes the divisor's sign (SIMION 2024: 7%-3 is -2).
+#[test]
+fn remainder_with_negative_divisor_follows_lua() {
+    for (expression, value) in [
+        ("7%-3", "-2"),
+        ("-7%-3", "-1"),
+        ("-7%3", "2"),
+        ("6%-3", "0"),
+        ("7.5%-2", "-0.5"),
+        ("7%3", "1"),
+    ] {
+        assert_eq!(
+            electrode_points(&format!(
+                "e(1){{fill{{within{{circle(2+({expression}),20,5)}}}}}}"
+            )),
+            electrode_points(&format!(
+                "e(1){{fill{{within{{circle(2+({value}),20,5)}}}}}}"
+            )),
+            "{expression}"
+        );
+    }
+}
+
+/// Point counts of SIMION 2024 `gem2pa`; the outline is filled even-odd.
+#[test]
+fn polylines_winding_more_than_once_are_not_convex() {
+    for (vertices, points) in [
+        ("20,38,30,6,4,26,36,26,10,6", 320),
+        ("5,5,30,5,30,30,5,30,5,5,30,5,30,30,5,30", 100),
+        ("9,-1,2,18,-2,2,18,-1,2,36,-2,2,27,-1,2,54,-2,2", 553),
+        ("5,5,30,5,30,30,5,30,5,5", 676),
+    ] {
+        assert_eq!(
+            electrode_points(&format!("e(1){{fill{{within{{polyline({vertices})}}}}}}")),
+            points,
+            "{vertices}"
+        );
+    }
+}

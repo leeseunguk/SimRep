@@ -48,6 +48,7 @@ use simrep_solve::mg::{Geometry, Grid};
 use tauri::State;
 use tauri::ipc::Response;
 
+use crate::overwrite;
 use crate::pa::{PaError, Reason, file_name};
 use crate::session::AppState;
 
@@ -940,6 +941,9 @@ pub struct BuildRequest {
     sidecar: bool,
     #[serde(default)]
     cad_surface: CadSurface,
+    /// Existing files the user agreed to replace: this build's and those of the refine after it.
+    #[serde(default)]
+    overwrite: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1026,7 +1030,7 @@ pub async fn build_geometry(
         .map_err(|e| PaError::new("unexpected", e.to_string()))?
 }
 
-fn build(state: &AppState, r: BuildRequest) -> Result<BuildResult, PaError> {
+pub(crate) fn build(state: &AppState, r: BuildRequest) -> Result<BuildResult, PaError> {
     let start = Instant::now();
     let path = PathBuf::from(&r.path);
     let dir = PathBuf::from(&r.output_dir);
@@ -1057,6 +1061,19 @@ fn build(state: &AppState, r: BuildRequest) -> Result<BuildResult, PaError> {
             return Err(fail_with(Reason::new("sharedVoltage").with("n", a.number)));
         }
     }
+    // Before any work: the build's files and the ones the wizard's refine writes next. An existing
+    // sidecar counts even when none is written, because it is removed.
+    let side = dir.join(format!("{stem}.cuts.json"));
+    let written = [out.clone(), side];
+    let refined =
+        std::iter::once("pa0".to_owned()).chain(voltages.keys().map(|n| format!("pa{n}")));
+    let all: Vec<PathBuf> = written
+        .iter()
+        .cloned()
+        .chain(refined.map(|e| dir.join(format!("{stem}.{e}"))))
+        .collect();
+    overwrite::check(&all, &r.overwrite).map_err(fail_with)?;
+    let claim = || overwrite::claim(&written, &r.overwrite).map_err(fail_with);
     let number_of = |index: usize| r.parts.iter().find(|a| a.index == index).map(|a| a.number);
 
     // Sources: (name, number, shape, flight geometry for the v3 sidecar) per part, plus the PA template.
@@ -1086,6 +1103,7 @@ fn build(state: &AppState, r: BuildRequest) -> Result<BuildResult, PaError> {
                     })? as f64;
                 }
             }
+            let _claim = claim()?;
             return finish_aligned(state, &out, pa, start);
         }
         validate_grid(r.dims, r.spacing, r.origin)?;
@@ -1264,6 +1282,7 @@ fn build(state: &AppState, r: BuildRequest) -> Result<BuildResult, PaError> {
         cylindrical,
     };
     let cuts = prepared.cut_cells(None).map_err(fail)?;
+    let _claim = claim()?;
     let mut files = Vec::new();
     if r.sidecar {
         let cuts_per_node: Vec<NodeCuts> = (0..owners.len())
@@ -1398,4 +1417,54 @@ fn finish_aligned(
         cut_nodes: None,
         ms: start.elapsed().as_secs_f64() * 1e3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every file of the build and of the refine that follows it is asked about before anything is written.
+    #[test]
+    fn a_build_replaces_no_file_unasked() {
+        for method in ["aligned", "cutcell"] {
+            let dir =
+                std::env::temp_dir().join(format!("simrep-build-{method}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let gem = dir.join("lens.gem");
+            std::fs::write(
+                &gem,
+                "pa_define(9,9,1,planar,none)\ne(1) { fill { within { box(0,0,2,8) } } }\ne(2) { fill { within { box(6,0,8,8) } } }\n",
+            )
+            .unwrap();
+            let request = |overwrite: &[&str]| -> BuildRequest {
+                serde_json::from_value(serde_json::json!({
+                    "path": gem, "units": null, "repair": true, "method": method,
+                    "parts": [{"index": 0, "number": 1, "voltage": 0.0}, {"index": 1, "number": 2, "voltage": 0.0}],
+                    "dims": [9, 9, 1], "spacing": [1.0, 1.0, 1.0], "origin": [0.0, 0.0, 0.0],
+                    "outputDir": dir, "stem": "lens", "sidecar": false, "overwrite": overwrite,
+                }))
+                .unwrap()
+            };
+            let mine = ["lens.pa#", "lens.pa2", "lens.cuts.json"];
+            for name in mine {
+                std::fs::write(dir.join(name), "mine").unwrap();
+            }
+            let state = AppState::default();
+            let refused = build(&state, request(&["lens.pa#"])).err().unwrap();
+            let json = serde_json::to_value(&refused).unwrap();
+            assert_eq!(
+                json["reason"]["params"]["names"],
+                serde_json::json!(["lens.cuts.json", "lens.pa2"])
+            );
+            for name in mine {
+                assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"mine");
+            }
+            assert!(build(&state, request(&mine)).is_ok());
+            assert!(std::fs::read(dir.join("lens.pa#")).unwrap().len() > 32);
+            assert!(!dir.join("lens.cuts.json").exists());
+            // The refine's own outputs are its business.
+            assert_eq!(std::fs::read(dir.join("lens.pa2")).unwrap(), b"mine");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }

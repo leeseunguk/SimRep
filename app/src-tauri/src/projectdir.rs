@@ -27,8 +27,11 @@ mod platform;
 const PROJECT_EXTENSION: &str = "simrep";
 // Native resource budgets, independent of the WebView or externally supplied project files.
 // Keep these constants together so installations can tune their storage policy at build time.
-pub const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
+/// Every file the UI stores must read back: MAX_RUN_CAP_MB in src/state/runFormat.ts caps a run at this.
+pub const MAX_READ_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_METADATA_READ_BYTES: u64 = 1024 * 1024;
+/// A saved chat: src/ai/history.ts clips each message (20 000 characters), not their number.
+pub const MAX_CHAT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_LIST_ENTRIES: usize = 10_000;
 pub const MAX_LIST_DEPTH: usize = 64;
 
@@ -109,8 +112,25 @@ fn resolve(project: &str, rel: &str, allow_empty: bool) -> Result<PathBuf, PaErr
     Ok(path)
 }
 
+/// The largest file `rel` may be: what is written must read back.
+fn max_bytes(rel: &str) -> u64 {
+    if rel.starts_with("ai/") {
+        MAX_CHAT_BYTES
+    } else if rel.ends_with("/run.json") {
+        MAX_METADATA_READ_BYTES
+    } else {
+        MAX_READ_BYTES
+    }
+}
+
 /// Writes `bytes` to `rel` inside the data folder, creating the folder and parents on demand.
 pub fn write(project: &str, rel: &str, bytes: &[u8]) -> Result<(), PaError> {
+    let limit = max_bytes(rel);
+    if bytes.len() as u64 > limit {
+        return Err(refused(format!(
+            "project file exceeds the limit of {limit} bytes"
+        )));
+    }
     let path = resolve(project, rel, false)?;
     let parent = path.parent().unwrap();
     let dir = platform::Directory::open(parent, true)?;
@@ -139,11 +159,7 @@ pub fn write(project: &str, rel: &str, bytes: &[u8]) -> Result<(), PaError> {
 
 pub fn read(project: &str, rel: &str) -> Result<Vec<u8>, PaError> {
     let path = resolve(project, rel, false)?;
-    let limit = if rel.starts_with("ai/") || rel.ends_with("/run.json") {
-        MAX_METADATA_READ_BYTES
-    } else {
-        MAX_READ_BYTES
-    };
+    let limit = max_bytes(rel);
     let file = std::fs::File::open(path)?;
     if file.metadata()?.len() > limit {
         return Err(refused(format!(
@@ -439,5 +455,14 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert!(sha256_file(&t.0.join("missing")).is_err());
+    }
+
+    /// The UI stores runs of up to 200 MB by default (state/runFormat.ts): they must read back.
+    #[test]
+    fn a_run_under_the_default_cap_reads_back() {
+        let (_t, project) = temp("large");
+        let bytes = vec![7u8; 68_000_032]; // results.bin of 1 000 000 ions
+        write(&project, "runs/r1/results.bin", &bytes).unwrap();
+        assert!(read(&project, "runs/r1/results.bin").unwrap() == bytes);
     }
 }

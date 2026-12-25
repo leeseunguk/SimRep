@@ -18,7 +18,15 @@ file reading, parsing, allocation, and PA writing are excluded.
 
 - Traditional case-insensitive commands and synonyms, comma or space argument
   separators, omitted positional arguments, `;` and `--` line comments, and
-  `--[[...]]` comments.
+  `--[[...]]` comments. As in SIMION, a file without a Lua `--` comment is in
+  compatibility mode: `;` starts a comment (also between Lua statements), and
+  inside an argument list (or a loop generating one) a spaced `-` that touches
+  its operand, or a spaced `+` that touches a digit, starts a new argument.
+  `circle(20 -5 +25)` is `circle(20,-5,25)` and `circle(20 -r,25)` is
+  `circle(20,-r,25)`, while `20 - r`, `20-r` and `(20 -r)` subtract. A `--`
+  comment disables both rules.
+- More parameters than a command takes, e.g. `e(5 -2)`, are an error with the
+  same limits as SIMION, instead of being ignored.
 - Positional `pa_define(...)`, named `pa_define{...}`, dimensions in points,
   `gx/gy/gz` grid units, `wx/wy/wz` lengths, and `5*mm` length dimensions.
   Planar/cylindrical symmetry, axis mirroring, electric/magnetic type,

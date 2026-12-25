@@ -1,7 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { backendError, errorMessage, ionTrace } from "../scene/backend";
 import type { Surface } from "../scene/flight";
-import { flyRequest } from "../scene/simulation";
+import { shownRequest } from "../scene/simulation";
 import { useApp, type PaObject } from "../state/store";
 import { useResults } from "./store";
 
@@ -90,7 +90,7 @@ function schedule() {
         if (t && t.objectId === ion.objectId && t.index === ion.index && t.flight === flight) continue;
         useResults.setState({ traceStatus: "loading" });
         try {
-          const data = parseTrace(await ionTrace(flyRequest(o), ion.index));
+          const data = parseTrace(await ionTrace(shownRequest(o), ion.index));
           const now = useResults.getState().ion;
           if (now?.objectId === ion.objectId && now.index === ion.index) {
             useResults.setState({ trace: { objectId: ion.objectId, index: ion.index, flight, data }, traceStatus: "idle", traceError: null });

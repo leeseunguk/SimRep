@@ -23,7 +23,7 @@ const warnings = (value, out = []) => { if (!obj(value) && !Array.isArray(value)
 export function optimizeTool({ inputFile, insideWorkspace, prepareOutput, runTool, timeoutSeconds }) {
   return {
     name: 'optimize_design', title: 'Optimize design', readOnly: false,
-    description: 'Write and evaluate a numeric GEM template in bounded per-evaluation folders. Requires approval. Resumes an identical run from history; budget can be increased. Infeasible objective is represented as "+inf".',
+    description: 'Write and evaluate a numeric GEM template in bounded per-evaluation folders. Requires approval. Resumes an identical run from history; budget can be increased. Infeasible objective is represented as "+inf". Verdict: converged (nelder-mead met xtol and ftol), grid_complete (every grid point evaluated; the best grid point, not a proven optimum) or budget_exhausted (cut short by budget or time; a candidate).',
     inputSchema: { type: 'object', additionalProperties: false, required: ['template', 'parameters', 'electrodes', 'objective', 'out'], properties: {
       template: { type: 'string' }, parameters: { type: 'array', minItems: 1, maxItems: 6, items: { type: 'object', additionalProperties: false, required: ['name', 'min', 'max', 'initial'], properties: { name: { type: 'string' }, min: { type: 'number' }, max: { type: 'number' }, initial: { type: 'number' }, step: { type: 'number' } } } },
       electrodes: { type: 'array', items: { type: 'string' }, minItems: 1 }, objective: { type: 'object', description: 'flight_scalar: key, fly, target?, minimize?; analyzer: analyzer_scan inputs, targets and weights.' }, out: { type: 'string' }, refine: { type: 'object', description: 'Optional refine_geometry settings, excluding input, electrode, out and gap_check.' }, fixed: { type: 'object', description: 'Fixed named numeric placeholders; gap_check is always error.' }, budget: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, method: { type: 'string', enum: ['nelder-mead', 'grid'] }, xtol: { type: 'number', exclusiveMinimum: 0 }, ftol: { type: 'number', exclusiveMinimum: 0 }, confirm_grid: { type: 'boolean' }
@@ -57,6 +57,8 @@ export function optimizeTool({ inputFile, insideWorkspace, prepareOutput, runToo
       const fingerprint = createHash('sha256').update(JSON.stringify({ template, parameters: args.parameters, electrodes: args.electrodes, objective, refine, fixed, method, xtol, ftol, dependencies })).digest('hex')
       let history = []
       try { const saved = JSON.parse(await readFile(inputFile(historyPath, 'history'), 'utf8')); check(saved.fingerprint === fingerprint && Array.isArray(saved.history), 'history does not match this design'); history = saved.history } catch (error) { if (error.code !== 'ENOENT' && !String(error.message).includes('does not exist:')) throw error }
+      // Out of time says nothing about the design: evaluate it again.
+      if (history.at(-1)?.timeout) history.pop()
       check(history.length <= budget, 'budget is smaller than existing history')
       let cursor = 0, expired = false
       const deadline = workflowDeadline.getStore()
@@ -81,17 +83,18 @@ export function optimizeTool({ inputFile, insideWorkspace, prepareOutput, runToo
           }
           check(finite(value), 'objective is not finite')
         } catch (error) { if (Date.now() >= deadline) expired = true; reason = error.message; notes.push(reason); value = '+inf' }
-        const entry = { parameters: values, objective: value, metric, reason, warnings: [...new Set(notes)], compute_ms: cost }
+        const entry = { parameters: values, objective: value, metric, reason, warnings: [...new Set(notes)], compute_ms: cost, ...(expired && value === '+inf' && { timeout: true }) }
         if (!confirmation) { history.push(entry); cursor++; await save() }
         return entry
       }
       const score = e => e?.objective === '+inf' ? Infinity : e?.objective ?? Infinity
       const n = args.parameters.length, initial = args.parameters.map(p => p.initial)
-      let converged = false
+      let converged = false, gridComplete = false
       if (method === 'grid') {
-        const axes = args.parameters.map(p => { const step = p.step ?? (p.max-p.min)/4; const count = Math.min(101, Math.floor((p.max-p.min)/step)+1); return Array.from({length:count}, (_,i) => p.min+i*step) })
+        const axes = args.parameters.map(p => { const step = p.step ?? (p.max-p.min)/4; const count = Math.min(101, Math.floor((p.max-p.min)/step+1e-9)+1); return Array.from({length:count}, (_,i) => p.min+i*step) })
         const points = n === 1 ? axes[0].map(x => [x]) : axes[0].flatMap(x => axes[1].map(y => [x,y]))
-        for (const point of points) if (!await evaluate(point)) break
+        gridComplete = true // An axis cut at 101 points never is: the budget ends at 100.
+        for (const point of points) if (!await evaluate(point) || expired) { gridComplete = false; break }
       } else {
         const simplex = []; let first = await evaluate(initial); if (first) simplex.push({ p: initial, e: first })
         for (let i=0; i<n && simplex.length === i+1; i++) { const p = [...initial], d = args.parameters[i].step ?? (args.parameters[i].max-args.parameters[i].min)*0.05; p[i] = Math.min(args.parameters[i].max, initial[i]+d); if (p[i] === initial[i]) p[i] = Math.max(args.parameters[i].min, initial[i]-d); const e = await evaluate(p); if (e) simplex.push({p,e}) }
@@ -111,7 +114,7 @@ export function optimizeTool({ inputFile, insideWorkspace, prepareOutput, runToo
       const feasible = history.filter(e => finite(e.objective)).sort((a,b) => a.objective-b.objective), best = feasible[0] ?? null
       let confirmation = null
       if (args.confirm_grid && best && !expired) { confirmation = await evaluate(args.parameters.map(p => best.parameters[p.name]), true); if (confirmation && finite(confirmation.objective)) confirmation.change = confirmation.objective-best.objective }
-      return { text: JSON.stringify({ schema_version: 1, best_parameters: best?.parameters ?? null, best_objective: best?.objective ?? '+inf', history, converged, verdict: converged ? 'converged' : 'budget_exhausted', ...(expired && { timeout: true }), recommendation_note: 'A non-converged result is a candidate, not an optimum. Quantities not in the objective were not checked.', confirmation, history_file: historyPath }), isError: false }
+      return { text: JSON.stringify({ schema_version: 1, best_parameters: best?.parameters ?? null, best_objective: best?.objective ?? '+inf', history, converged, verdict: converged ? 'converged' : gridComplete ? 'grid_complete' : 'budget_exhausted', ...(expired && { timeout: true }), recommendation_note: gridComplete ? 'Every grid point was evaluated. This is the best grid point, not a proven optimum: values between the points were not checked. Quantities not in the objective were not checked.' : 'A non-converged result is a candidate, not an optimum. Quantities not in the objective were not checked.', confirmation, history_file: historyPath }), isError: false }
     }),
   }
 }

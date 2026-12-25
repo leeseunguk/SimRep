@@ -216,14 +216,10 @@ impl Gpu {
             return Err("stencil exceeds f32 range".into());
         }
         let kernels = Kernels::new(self).await?;
-        let mut dims = vec![grid.dims];
-        while dims.last().unwrap().iter().any(|n| *n > 4) {
-            dims.push(
-                dims.last()
-                    .unwrap()
-                    .map(|n| if n <= 2 { n } else { n / 2 + 1 }),
-            );
-        }
+        let dims = crate::mg::hierarchy(
+            grid,
+            (self.device.limits().max_storage_buffer_binding_size / 108) as usize,
+        );
         let mut levels = Vec::new();
         for (i, d) in dims.iter().enumerate() {
             let child = dims.get(i + 1).unwrap_or(d);

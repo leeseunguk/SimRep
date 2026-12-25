@@ -77,16 +77,19 @@ impl CutCells {
         electrodes: &[Electrode],
         maximum_root_distance: f64,
     ) -> Result<Self, SolveError> {
-        Self::prepare(grid, origin, electrodes, maximum_root_distance, false)
+        Self::prepare(grid, origin, electrodes, maximum_root_distance, None)
     }
 
     /// Local adaptive subdomain; its Dirichlet anchor may be in the base grid.
+    /// `domain` is that base grid. Its physical extent, not the patch extent,
+    /// sets the snap distance, so a surface does not move with the patch size.
     pub fn new_patch(
         grid: Grid,
         origin: Point,
         electrodes: &[Electrode],
+        domain: Grid,
     ) -> Result<Self, SolveError> {
-        Self::prepare(grid, origin, electrodes, f64::INFINITY, true)
+        Self::prepare(grid, origin, electrodes, f64::INFINITY, Some(domain))
     }
 
     fn prepare(
@@ -94,7 +97,7 @@ impl CutCells {
         origin: Point,
         electrodes: &[Electrode],
         maximum_root_distance: f64,
-        unanchored: bool,
+        parent: Option<Grid>,
     ) -> Result<Self, SolveError> {
         let count = grid
             .dims
@@ -127,10 +130,11 @@ impl CutCells {
             .filter(|&a| grid.dims[a] > 1)
             .map(|a| grid.spacing[a])
             .fold(f64::INFINITY, f64::min);
+        let domain = parent.unwrap_or(grid);
         let length = (0..3)
-            .map(|a| (grid.dims[a] - 1) as f64 * grid.spacing[a])
+            .map(|a| domain.dims[a].saturating_sub(1) as f64 * domain.spacing[a])
             .fold(0.0, f64::max);
-        if !length.is_finite() {
+        if !length.is_finite() || length <= 0.0 {
             return Err(mg::invalid("SDF domain extent must be finite"));
         }
         let snap_distance = 2.0 * h * h / length;
@@ -172,7 +176,7 @@ impl CutCells {
             .iter()
             .map(|e| e.map_or(0.0, |e| electrodes[e].voltage))
             .collect();
-        if !unanchored && !fixed.iter().any(|&f| f) {
+        if parent.is_none() && !fixed.iter().any(|&f| f) {
             return Err(mg::invalid("SDF grid must contain a conductor node"));
         }
         let axes: [Axis; 3] = std::array::from_fn(|a| {
@@ -182,6 +186,15 @@ impl CutCells {
             };
             Axis::new(grid.dims[a], grid.spacing[a], radial)
         });
+        // A field steeper than distance (reported by sampled SDFs) needs
+        // proportionally shorter tracing steps, or a thin conductor is skipped.
+        let slopes: Vec<_> = electrodes
+            .iter()
+            .map(|e| e.shape.lipschitz_bound().max(1.0))
+            .collect();
+        if slopes.iter().any(|slope| !slope.is_finite()) {
+            return Err(mg::invalid("SDF Lipschitz bound must be finite"));
+        }
         let strides = [1, grid.dims[0], grid.dims[0] * grid.dims[1]];
         let edge = grid.spacing.into_iter().fold(0.0_f64, f64::max);
         let root_tol = (snap_distance / 64.0).min(maximum_root_distance);
@@ -225,7 +238,7 @@ impl CutCells {
                     let end = at(j);
                     let mut hit: Option<(f64, f64)> = None;
                     let root_tol = (snap_distance / 64.0).min(maximum_root_distance);
-                    for electrode in electrodes {
+                    for (electrode, slope) in electrodes.iter().zip(&slopes) {
                         // Free starts are outside every electrode. A segment with
                         // no triangle inside the root tolerance cannot be a hit.
                         if electrode.shape.segment_clear(p, end, root_tol) {
@@ -235,7 +248,7 @@ impl CutCells {
                             electrode.shape.as_ref(),
                             p,
                             end,
-                            grid.spacing[a],
+                            grid.spacing[a] * slope,
                             root_tol,
                         ) && hit.is_none_or(|(previous, _)| t < previous)
                         {
@@ -386,6 +399,8 @@ pub fn surface_fraction(
 
 /// Sphere tracing detects even an electrode crossed between two free endpoints.
 /// Once bracketed, bisection gives a geometry root independent of SDF magnitude.
+/// `length` is the segment length times the shape's Lipschitz bound, so that
+/// `d/length` never steps past the surface.
 fn intersection(
     shape: &dyn SignedDistance,
     p: Point,

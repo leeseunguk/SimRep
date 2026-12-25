@@ -1015,3 +1015,122 @@ fn gpu_sds_exact_damped_rotation_and_diffusion() {
     let single_trial = prepared.fly(&particles, &options).unwrap();
     compare(&all.results, &single_trial.results, 1e-15);
 }
+
+/// The CPU map falls back to exact Biot-Savart where calibration fails; the
+/// uploaded map must not keep a rejected (here 0.5 mm radius) rectangle.
+#[test]
+fn gpu_coil_map_keeps_the_calibration_gate() {
+    let mut electric = empty_electric();
+    electric.bounds_mm = Some([[-2.0; 3], [2.0; 3]]);
+    let magnetic =
+        MagneticField::solenoid([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.5, 1000.0, 16).unwrap();
+    let prepared = magnetic.prepare_coil_map(electric.bounds_mm).unwrap();
+    eprintln!("coil calibration: {:?}", prepared.calibration());
+    let accepted = prepared.calibration().iter().filter(|c| c.accepted).count();
+    assert!(accepted < prepared.calibration().len());
+    let mut data = vec![0.0];
+    let base = coil_map::append(&magnetic, &electric, &mut data).unwrap() as usize;
+    assert_eq!(data[base] as usize, accepted);
+
+    let Some(gpu) = pollster::block_on(Gpu::new(Backends::VULKAN)).unwrap() else {
+        eprintln!("SKIP GPU coil calibration flight: no Vulkan adapter");
+        return;
+    };
+    let options = FlightOptions {
+        duration_us: 2.0,
+        initial_step_us: 0.01,
+        max_step_us: 0.01,
+        ..Default::default()
+    };
+    let particles = [Particle::new(100.0, 1.0, [-1.0, 0.21, 0.0], [1.0, 0.0, 0.05], 0.0).unwrap()];
+    let cpu = crate::fly_many(&Combined(&electric, &magnetic), &particles, &options).unwrap();
+    let actual = gpu
+        .prepare_physics(&electric, &[], &magnetic, None, 1)
+        .unwrap()
+        .fly(&particles, &options)
+        .unwrap();
+    let difference: Vec<_> = (0..3)
+        .map(|a| actual.results[0].final_state.position_mm[a] - cpu[0].final_state.position_mm[a])
+        .collect();
+    eprintln!("coil flight GPU-CPU position difference: {difference:?} mm");
+    compare(
+        &cpu,
+        &actual.results,
+        if gpu.has_f64() { 2e-9 } else { 2e-4 },
+    );
+}
+
+/// Adaptive patches are CPU-only; flying the base grid instead would be a
+/// silently different field.
+#[test]
+fn gpu_refuses_adaptive_patches_instead_of_ignoring_them() {
+    use crate::adaptive::{AdaptiveManifest, AdaptivePatchManifest};
+    let Some(gpu) = pollster::block_on(Gpu::new(Backends::VULKAN)).unwrap() else {
+        eprintln!("SKIP GPU adaptive refusal: no Vulkan adapter");
+        return;
+    };
+    let base = GridField::new(PotentialArray::new(9, 5, 1)).unwrap();
+    let mut patch = PotentialArray::new(13, 9, 1);
+    (patch.dx_mm, patch.dy_mm) = (0.5, 0.5);
+    let manifest = AdaptiveManifest {
+        schema_version: 1,
+        base: "base.pa0".into(),
+        origin_mm: [0.0; 3],
+        spacing_mm: [1.0; 3],
+        reference_voltage: 1.0,
+        electrode_voltages: Default::default(),
+        patches: vec![AdaptivePatchManifest {
+            level: 1,
+            factor: 2,
+            bounds_mm: [[2.0, 0.0, 0.0], [6.0, 4.0, 0.0]],
+            origin_mm: [1.0, 0.0, 0.0],
+            spacing_mm: [0.5, 0.5, 1.0],
+            file: "patch.pa0".into(),
+            ghost_layers: 2,
+        }],
+    };
+    let field = InstanceField::new(
+        base.clone(),
+        [0.0; 3],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        1.0,
+        None,
+        None,
+    )
+    .unwrap()
+    .with_adaptive(crate::AdaptiveField::new(base, &manifest, vec![patch]).unwrap());
+    assert!(gpu.prepare(&field, &[]).is_err());
+}
+
+#[test]
+fn gpu_refuses_several_unbounded_magnetic_arrays() {
+    let Some(gpu) = pollster::block_on(Gpu::new(Backends::VULKAN)).unwrap() else {
+        eprintln!("SKIP GPU magnetic array bounds: no Vulkan adapter");
+        return;
+    };
+    let place = |origin: f64, bounds| {
+        let mut array = PotentialArray::new(5, 5, 1);
+        array.field_type = FieldType::Magnetic;
+        MagneticPa::placed(
+            array,
+            1.0,
+            [origin, 0.0, 0.0],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            1.0,
+            bounds,
+        )
+        .unwrap()
+    };
+    let bounds = Some([[-1000.0; 3], [1000.0; 3]]);
+    for (bounds, accepted) in [(None, false), (bounds, true)] {
+        let magnetic = MagneticField {
+            arrays: vec![place(0.0, bounds), place(4.0, bounds)],
+            ..Default::default()
+        };
+        assert_eq!(
+            gpu.prepare_physics(&empty_electric(), &[], &magnetic, None, 1)
+                .is_ok(),
+            accepted
+        );
+    }
+}

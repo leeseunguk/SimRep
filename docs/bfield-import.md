@@ -18,7 +18,9 @@ simrep fly --particles ions.ion --bfield-map axis.txt \
 
 All internal values and public flight fields use mm and gauss. Supported
 coordinate units are `mm`, `m`, `cm`, `inch` (`in`); flux units are `G`
-(`gauss`), `T` (`tesla`), `mT`. `--bfield-map-units length/flux` overrides
+(`gauss`), `T` (`tesla`), `mT`; `Vs/m^2` and `Wb/m^2` (CST) are read as tesla.
+Bracketed micro/nano/kilo units such as `[uT]` or `[um]` are errors unless
+overridden. `--bfield-map-units length/flux` overrides
 recognized bracketed/parenthesized units or unit words in headers. Otherwise
 headers are inspected, then **mm/G** is assumed and printed. Model, version,
 date, file and project labels are ignored during unit detection. Mixed

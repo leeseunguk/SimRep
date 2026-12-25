@@ -308,3 +308,37 @@ fn gpu_expression_is_evaluated_at_each_ions_absolute_stage_time() {
     assert_eq!(actual.results[0].splat_reason, reference.splat_reason);
     assert!((actual.results[0].tof_us - reference.tof_us).abs() < 1e-6);
 }
+
+#[test]
+fn gpu_voltage_edge_between_clock_ticks_keeps_the_ion_flying() {
+    let Some(gpu) = pollster::block_on(Gpu::new(Backends::VULKAN)).unwrap() else {
+        eprintln!("SKIP GPU edge clock: no Vulkan adapter");
+        return;
+    };
+    if !gpu.has_f64() {
+        eprintln!("SKIP GPU edge clock: no SHADER_F64");
+        return;
+    }
+    // Birth far before an absolute-time pulse: v = q/m*E*(t_end-edge).
+    let field = driven("step(0.08)");
+    let ion = Particle::new(
+        ELECTRIC_ACCELERATION,
+        1.0,
+        [1.0, 2.0, 0.0],
+        [0.0; 3],
+        -12345.6,
+    );
+    let options = FlightOptions {
+        duration_us: 12346.6,
+        ..Default::default()
+    };
+    let mut prepared = gpu.prepare(&field, &[]).unwrap();
+    let r = prepared.fly(&[ion.unwrap()], &options).unwrap();
+    let r = &r.results[0];
+    assert_eq!(r.splat_reason, SplatReason::TimeLimit, "{r:?}");
+    assert!(
+        (r.final_state.velocity_mm_per_us[0] - 0.92).abs() < 1e-9,
+        "{r:?}"
+    );
+    assert!(r.accepted_steps < 200, "{r:?}");
+}

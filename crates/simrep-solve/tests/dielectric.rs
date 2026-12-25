@@ -323,3 +323,132 @@ fn dielectric_free_charge_at_cylindrical_axis_uses_physical_not_weighted_source(
     );
     assert!(values.iter().zip(&exact).all(|(v, e)| (v - e).abs() < 1e-9));
 }
+
+/// Metal at x=0 (0 V) and x=0.6 (100 V), epsilon=10 on [0.3, end].
+/// Returns the potential at the last vacuum node and at x=0.3.
+fn slab_on_metal(cells: usize, end: f64) -> (Vec<f64>, f64) {
+    let n = 6 * cells + 1;
+    let grid = Grid {
+        dims: [n, 5, 1],
+        spacing: [0.1 / cells as f64; 3],
+        geometry: Geometry::Planar,
+    };
+    let fixed: Vec<_> = (0..n * 5).map(|i| i % n == 0 || i % n == n - 1).collect();
+    let shape = Sdf::Plane {
+        normal: [-1.0, 0.0, 0.0],
+        offset: -0.3,
+    }
+    .intersection(Sdf::Plane {
+        normal: [1.0, 0.0, 0.0],
+        offset: end,
+    });
+    let material = Permittivity::from_regions(
+        grid,
+        &fixed,
+        [0.0; 3],
+        1.0,
+        &[Region {
+            relative_permittivity: 10.0,
+            shape: &shape,
+        }],
+    )
+    .unwrap();
+    let mut values: Vec<_> = (0..n * 5)
+        .map(|i| f64::from(i % n == n - 1) * 100.0)
+        .collect();
+    assert!(material.solve(&mut values, options()).unwrap().converged);
+    (values[..n].to_vec(), grid.spacing[0])
+}
+
+#[test]
+fn dielectric_ending_at_metal_has_no_false_vacuum_gap() {
+    // Series capacitors: V(0.3) = 100*0.3/(0.3 + 0.3/10) = 90.909 V. Node
+    // sampling puts the free interface half a cell early; that known shift is
+    // the only discretization error of this one-dimensional problem.
+    for cells in [1, 2, 4, 8, 16] {
+        for end in [0.6 - 1e-12, 0.6, 0.7] {
+            let (values, h) = slab_on_metal(cells, end);
+            let vacuum = 0.3 - 0.5 * h;
+            let resistance = vacuum + (0.6 - vacuum) / 10.0;
+            let expected = 100.0 * (vacuum + 0.05 * h) / resistance;
+            let v = values[3 * cells];
+            println!("slab h={h} end={end}: V(0.3)={v:.4}, discrete exact {expected:.4}");
+            assert!((v - expected).abs() < 1e-8);
+            assert!((v - 100.0 / 1.1).abs() < 16.0 * h);
+        }
+    }
+}
+
+#[test]
+fn vacuum_gap_between_dielectric_and_metal_is_kept() {
+    // The dielectric stops 0.1 short of the metal. Displacement continuity:
+    // V(0.3) = 0.3/(0.3 + 0.02 + 0.1) = 71.43 V.
+    let exact = 100.0 * 0.3 / 0.42;
+    let mut previous = f64::INFINITY;
+    for cells in [2, 4, 8, 16] {
+        let (values, h) = slab_on_metal(cells, 0.5);
+        let error = (values[3 * cells] - exact).abs();
+        // The last cell next to the metal must carry the vacuum field.
+        let n = values.len();
+        let d_gap = (values[n - 1] - values[n - 2]) / h;
+        let d_vacuum = (values[1] - values[0]) / h;
+        println!("gap h={h}: V(0.3) error={error:.4e}");
+        assert!((d_gap / d_vacuum - 1.0).abs() < 1e-8);
+        assert!(error < 0.6 * previous);
+        previous = error;
+    }
+    assert!(previous < 0.5);
+}
+
+#[test]
+fn dielectric_rod_filling_a_metal_tube_matches_the_bessel_solution() {
+    // V(1, z) = cos(pi z) gives V = I0(pi r)/I0(pi) cos(pi z) for any uniform
+    // permittivity. A vacuum half-cell at the tube wall breaks this.
+    let bessel = |x: f64| {
+        let (mut term, mut sum) = (1.0, 1.0);
+        for k in 1..40 {
+            term *= (0.5 * x / k as f64).powi(2);
+            sum += term;
+        }
+        sum
+    };
+    let pi = std::f64::consts::PI;
+    let errors = [16, 32, 64].map(|m| {
+        let n = m + 1;
+        let h = 1.0 / m as f64;
+        let grid = Grid {
+            dims: [n, n, 1],
+            spacing: [h, h, 1.0],
+            geometry: Geometry::Cylindrical { radial_origin: 0.0 },
+        };
+        let exact = |i: usize| {
+            bessel(pi * (i % n) as f64 * h) / bessel(pi) * (pi * (i / n) as f64 * h).cos()
+        };
+        let fixed: Vec<_> = (0..n * n).map(|i| i % n == m).collect();
+        let mut values: Vec<_> = (0..n * n)
+            .map(|i| if fixed[i] { exact(i) } else { 0.0 })
+            .collect();
+        let rod = Sdf::Plane {
+            normal: [1.0, 0.0, 0.0],
+            offset: 1.0 - 1e-12,
+        };
+        let material = Permittivity::from_regions(
+            grid,
+            &fixed,
+            [0.0; 3],
+            1.0,
+            &[Region {
+                relative_permittivity: 10.0,
+                shape: &rod,
+            }],
+        )
+        .unwrap();
+        assert!(material.solve(&mut values, options()).unwrap().converged);
+        let error = (0..n * n)
+            .map(|i| (values[i] - exact(i)).abs())
+            .fold(0.0, f64::max);
+        println!("filled tube m={m}: error={error:.4e}");
+        error
+    });
+    assert!(errors[0] / errors[1] > 3.5 && errors[1] / errors[2] > 3.5);
+}

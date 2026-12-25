@@ -3,11 +3,12 @@ import type { Message } from "../i18n";
 import { quietly } from "../state/history";
 import { useApp, type PaObject } from "../state/store";
 import { useWizard, wizardDims, type WizardPart, type WizardState } from "../state/wizard";
-import { backendError, buildGeometry, errorMessage, inspectGeometry, openIob, type PathInfo } from "./backend";
+import { backendError, buildGeometry, errorMessage, inspectGeometry, openIob, type BuildRequest, type PathInfo } from "./backend";
 import { parseGeometryPacket, type GeometryInfo } from "./geometry";
 import { importPaths } from "./importFiles";
 import type { Vec3 } from "./mesh";
 import { IDENTITY, toWorld, type Placement } from "./placement";
+import { writeAsking } from "./overwrite";
 import { startRefine, waitForRefine } from "./simulation";
 
 /**
@@ -51,7 +52,22 @@ async function inspect(path: string, units: string | null, repair: boolean) {
   return parseGeometryPacket(await inspectGeometry(path, units, repair));
 }
 
+/** Counts wizards opened: what an earlier one still had running must not touch the present one. */
+let opened = 0;
+/** Newest inspection of the file; an older one's answer is dropped. */
+let inspection = 0;
+/** The units changed since the grid was last suggested. */
+let rescale = false;
+
+/** Changes the wizard opened as number `mine`, if it is still that one. */
+const patchWizard = (mine: number, patch: Partial<WizardState>) => {
+  if (mine === opened) useWizard.getState().set(patch);
+};
+
 export async function openWizard(entry: PathInfo) {
+  const mine = ++opened;
+  const latest = ++inspection;
+  rescale = true;
   const app = useApp.getState();
   const wizard = useWizard.getState();
   wizard.open({
@@ -82,15 +98,19 @@ export async function openWizard(entry: PathInfo) {
   app.setHome(false);
   app.log("info", { key: "log.wizardOpened", params: { file: entry.name } });
   try {
-    const [{ info, meshes }, outputDir] = await Promise.all([inspect(entry.path, null, true), defaultOutput(entry.path)]);
-    if (useWizard.getState().wizard?.path !== entry.path) return;
-    useWizard.getState().set({ status: "ready", info, meshes, parts: defaultParts(info), outputDir, ...defaultDomain(info) });
+    const [{ info, meshes }] = await Promise.all([
+      inspect(entry.path, null, true),
+      defaultOutput(entry.path).then((outputDir) => patchWizard(mine, { outputDir })),
+    ]);
+    if (latest !== inspection || !useWizard.getState().wizard) return;
+    rescale = false;
+    useWizard.getState().set({ status: "ready", info, meshes, parts: defaultParts(info), ...defaultDomain(info) });
     app.requestView({ type: "fit" });
     app.log("success", { key: "log.wizardInspected", params: { file: entry.name, parts: info.parts.length, triangles: info.previewTriangles, ms: Math.round(info.ms) } });
   } catch (err) {
     const e = backendError(err);
     const detail = errorMessage(e);
-    useWizard.getState().set({ status: "error", error: detail, cadUnavailable: e.code === "cadUnavailable" });
+    if (latest === inspection) useWizard.getState().set({ status: "error", error: detail, cadUnavailable: e.code === "cadUnavailable" });
     app.log("error", { key: "log.wizardFailed", params: { file: entry.name, detail } });
   }
 }
@@ -101,19 +121,23 @@ export async function reinspect(patch: { units?: string | null; repair?: boolean
   if (!w) return;
   const units = patch.units !== undefined ? patch.units : w.units;
   const repair = patch.repair ?? w.repair;
+  const latest = ++inspection;
+  if (patch.units !== undefined) rescale = true;
   useWizard.getState().set({ units, repair, status: "inspecting", error: null });
   try {
     const { info, meshes } = await inspect(w.path, units, repair);
     const now = useWizard.getState().wizard;
-    if (!now || now.path !== w.path) return;
+    if (!now || latest !== inspection) return;
     // Keep the user's assignments; a unit change rescales the suggested grid.
     const parts = info.parts.map((_, i) => now.parts[i] ?? defaultParts(info)[i]!);
-    const domain = patch.units !== undefined ? defaultDomain(info) : {};
+    const domain = rescale ? defaultDomain(info) : {};
+    const fit = rescale;
+    rescale = false;
     useWizard.getState().set({ status: "ready", info, meshes, parts, ...domain });
-    if (patch.units !== undefined) useApp.getState().requestView({ type: "fit" });
+    if (fit) useApp.getState().requestView({ type: "fit" });
   } catch (err) {
     const e = backendError(err);
-    useWizard.getState().set({ status: "error", error: errorMessage(e), cadUnavailable: e.code === "cadUnavailable" });
+    if (latest === inspection) useWizard.getState().set({ status: "error", error: errorMessage(e), cadUnavailable: e.code === "cadUnavailable" });
   }
 }
 
@@ -141,10 +165,11 @@ export async function runWizard() {
   if (!w?.info) return;
   const app = useApp.getState();
   const dims = wizardDims(w);
-  const set = useWizard.getState().set;
+  const mine = opened;
+  const set = (patch: Partial<WizardState>) => patchWizard(mine, patch);
   set({ status: "building", error: null, step: "refine" });
   try {
-    const build = await buildGeometry({
+    const request: Omit<BuildRequest, "overwrite"> = {
       path: w.path,
       units: w.units,
       repair: w.repair,
@@ -157,7 +182,10 @@ export async function runWizard() {
       stem: w.stem,
       sidecar: w.method === "cutcell" && w.sidecar,
       cadSurface: w.cadSurface,
-    });
+    };
+    const built = await writeAsking((overwrite) => buildGeometry({ ...request, overwrite }), { wanted: () => mine === opened && useWizard.getState().wizard !== null });
+    if (!built) return set({ status: "ready", step: w.step });
+    const { value: build, overwrite } = built;
     set({ build });
     app.log("success", { key: "log.wizardBuilt", params: { files: build.files.join(", "), points: build.points, ms: Math.round(build.ms) } });
     const [id] = await importPaths([build.paHash], { toasts: false });
@@ -171,7 +199,7 @@ export async function runWizard() {
     );
     set({ objectId: id, status: "refining" });
     const voltages: [number, number][] = [...new Map(w.parts.map((p) => [p.number, p.voltage])).entries()];
-    await startRefine(id, w.device, true, voltages);
+    await startRefine(id, w.device, true, voltages, overwrite);
     const ok = await waitForRefine(id);
     const after = useApp.getState().objects.find((o) => o.id === id);
     const note = after?.kind === "pa" ? after.refine?.note ?? null : null;

@@ -327,6 +327,8 @@ pub(super) fn shader(source: &str, wide: bool) -> String {
         .replace("bitcast<f32>(0x7fc00000u)", "f64(bitcast<NARROW>(0x7fc00000u))")
         .replace("f32", "f64")
         .replace("NARROW", "f32")
+        // Half-ULP resolution of the relative clock.
+        .replace("5.9604645e-8", "1.1102230246251565e-16")
         .replace(
             "localization = 27u;",
             if study_is("localization") {

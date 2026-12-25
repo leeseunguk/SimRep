@@ -268,7 +268,14 @@ Each `eval-NNNN` directory and `history.json` is retained. Reuse the same
 folder and inputs with a larger budget to resume; mismatched settings are
 rejected. `confirm_grid:true` additionally evaluates the best point at half
 the spacing, requiring explicit `refine.grid` and `refine.spacing`; this
-confirmation does not count against the search budget. A `budget_exhausted`
+confirmation does not count against the search budget.
+
+`verdict` is `converged` (Nelder-Mead met `xtol` and `ftol`), `grid_complete`
+(every point `min`, `min+step`, ... up to `max` was evaluated; `converged`
+stays false) or `budget_exhausted` (cut short by `budget` or by the time
+limit, which adds `timeout: true`). An axis is limited to 101 points, more
+than the largest budget, so such a grid is never complete. A `grid_complete`
+result is the best grid point, not a proven optimum. A `budget_exhausted`
 result is only a candidate; neither optimization convergence nor confirmation
 proves grid convergence or checks quantities outside the objective. The whole
 search is bounded by `SIMREP_MCP_TIMEOUT_S`.

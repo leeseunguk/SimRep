@@ -1,6 +1,6 @@
 import { formatBytes, type Message } from "../i18n";
 import { newId, useApp, type PaObject } from "../state/store";
-import { openPa, type PathInfo } from "./backend";
+import { closeSession, openPa, type PathInfo } from "./backend";
 import { computeLabels } from "./electrodes";
 import { defaultSource } from "./flight";
 import type { FileFormat } from "./formats";
@@ -189,6 +189,7 @@ async function importFrom(format: FileFormat, src: Source, toasts = true): Promi
     const e = err instanceof PaReadError ? err : new PaReadError("unexpected", err instanceof Error ? err.message : String(err));
     const now = useApp.getState();
     now.removeObject(id);
+    if (src.path !== null) closeSession(id); // the native core may have opened it already
     const expected = expectedBytes(head.bytes);
     const reason = failureMessage(e, formatLabel, {
       actual: formatBytes(now.lang, src.size),
@@ -201,7 +202,11 @@ async function importFrom(format: FileFormat, src: Source, toasts = true): Promi
   }
 
   const now = useApp.getState();
-  if (!now.objects.some((o) => o.id === id)) return null; // removed while reading
+  if (!now.objects.some((o) => o.id === id)) {
+    // Removed while reading: nothing else knows the native array.
+    if (src.path !== null) closeSession(id);
+    return null;
+  }
 
   now.replaceObject(id, object);
   now.select(id);

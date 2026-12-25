@@ -174,6 +174,9 @@ fn dimensions(text: &str) -> Result<[usize; 3], String> {
 }
 
 pub fn import(options: MeshImportOptions) -> GpuResult<()> {
+    if crate::flight_shards::same_file(&options.input, &options.output) {
+        return Err("mesh-import output must not overwrite the mesh input".into());
+    }
     let grid = GridSpec {
         dims: options.grid,
         origin_mm: options.origin,

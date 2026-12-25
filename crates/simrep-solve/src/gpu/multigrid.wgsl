@@ -74,21 +74,26 @@ fn coefficient(i: u32, c: vec3<u32>, s: u32) -> f32 {
     }
     return -weight(c) * matrix[p.offsets[axis] + 3u*c[axis] + plus];
 }
-// Endpoints are retained, including a final interval of length one.
-fn selected(c: u32, n: u32) -> u32 { return min(2u*c,n-1u); }
-fn lower(i: u32, n: u32, nc: u32) -> u32 {
-    if n == 1u { return 0u; }
-    return min(i/2u,nc-2u);
+// An axis keeps every node (nc==n), every second node and both endpoints, or
+// is merged into one (nc==1). For even n the final interval has length one
+// (nc==n/2+1) or three (nc==n/2).
+fn selected(c: u32, n: u32, nc: u32) -> u32 {
+    return select(select(2u*c,n-1u,c+1u==nc),c,nc==n);
 }
-fn fraction(i: u32, n: u32, lo: u32) -> f32 {
-    if n == 1u { return 0.0; }
-    return f32(i-selected(lo,n))/f32(selected(lo+1u,n)-selected(lo,n));
+fn lower(i: u32, n: u32, nc: u32) -> u32 {
+    if nc == 1u { return 0u; }
+    return min(select(i/2u,i,nc==n),nc-2u);
+}
+fn fraction(i: u32, n: u32, nc: u32, lo: u32) -> f32 {
+    if nc == 1u { return 0.0; }
+    let a = selected(lo,n,nc);
+    return f32(i-a)/f32(selected(lo+1u,n,nc)-a);
 }
 fn transfer_weight(fc: vec3<u32>, cc: vec3<u32>) -> f32 {
     var w = 1.0;
     for(var a=0u;a<3u;a++) {
         let lo = lower(fc[a],p.dims[a],p.coarse[a]);
-        let t = fraction(fc[a],p.dims[a],lo);
+        let t = fraction(fc[a],p.dims[a],p.coarse[a],lo);
         if cc[a] == lo { w *= 1.0-t; }
         else if cc[a] == lo+1u { w *= t; }
         else { return 0.0; }
@@ -98,14 +103,14 @@ fn transfer_weight(fc: vec3<u32>, cc: vec3<u32>) -> f32 {
 fn support_lo(c: vec3<u32>) -> vec3<u32> {
     var lo = vec3(0u);
     for(var a=0u;a<3u;a++) {
-        if c[a]>0u { lo[a] = selected(c[a]-1u,p.dims[a])+1u; }
+        if c[a]>0u { lo[a] = selected(c[a]-1u,p.dims[a],p.coarse[a])+1u; }
     }
     return lo;
 }
 fn support_hi(c: vec3<u32>) -> vec3<u32> {
     var hi = p.dims.xyz-vec3(1u);
     for(var a=0u;a<3u;a++) {
-        if c[a]+1u<p.coarse[a] { hi[a] = selected(c[a]+1u,p.dims[a])-1u; }
+        if c[a]+1u<p.coarse[a] { hi[a] = selected(c[a]+1u,p.dims[a],p.coarse[a])-1u; }
     }
     return hi;
 }
@@ -136,9 +141,9 @@ fn galerkin(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
                         lower(kc.y,p.dims.y,p.coarse.y),
                         lower(kc.z,p.dims.z,p.coarse.z));
                     let t=vec3(
-                        fraction(kc.x,p.dims.x,base.x),
-                        fraction(kc.y,p.dims.y,base.y),
-                        fraction(kc.z,p.dims.z,base.z));
+                        fraction(kc.x,p.dims.x,p.coarse.x,base.x),
+                        fraction(kc.y,p.dims.y,p.coarse.y,base.y),
+                        fraction(kc.z,p.dims.z,p.coarse.z,base.z));
                     for(var corner=0u;corner<8u;corner++) {
                         let delta=vec3(corner&1u,(corner>>1u)&1u,(corner>>2u)&1u);
                         let weights=select(vec3(1.0)-t,t,delta==vec3(1u));
@@ -171,12 +176,15 @@ fn product(i:u32,c:vec3<u32>) -> vec2<f32> {
             }
             return vec2(sum,diagonal(c)*2.0);
         }
+        // Differences, as in the f64 residual. diagonal*x minus the neighbors
+        // loses a weak axis to f32 rounding of a strong one.
+        sum=0.0;
         for(var a=0u;a<3u;a++) {
             let k=p.offsets[a]+3u*c[a];
-            if c[a]>0u { sum -= w*matrix[k]*x[i-strides[a]]; }
-            if c[a]+1u<p.dims[a] { sum -= w*matrix[k+1u]*x[i+strides[a]]; }
+            if c[a]>0u { sum += matrix[k]*(x[i]-x[i-strides[a]]); }
+            if c[a]+1u<p.dims[a] { sum += matrix[k+1u]*(x[i]-x[i+strides[a]]); }
         }
-        return vec2(sum,diagonal(c)*2.0);
+        return vec2(w*sum,diagonal(c)*2.0);
     }
     var ax=0.0;
     var bound=0.0;
@@ -268,7 +276,7 @@ fn prolong(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups) g
     var t:vec3<f32>;
     for(var a=0u;a<3u;a++) {
         base[a]=lower(c[a],p.dims[a],p.coarse[a]);
-        t[a]=fraction(c[a],p.dims[a],base[a]);
+        t[a]=fraction(c[a],p.dims[a],p.coarse[a],base[a]);
     }
     var value=x[i];
     for(var corner=0u;corner<8u;corner++) {

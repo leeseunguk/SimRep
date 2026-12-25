@@ -4,7 +4,7 @@ import { RunBadge } from "../components/SimulationSections";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { useI18n } from "../i18n";
-import { backendError, errorMessage, flightVelocities } from "../scene/backend";
+import { backendError, errorMessage } from "../scene/backend";
 import type { MessageKey } from "../i18n/en";
 import type { PaObject } from "../state/store";
 import { useApp } from "../state/store";
@@ -12,7 +12,7 @@ import { runOf } from "./analysis";
 import { CompareTab } from "./CompareTab";
 import { HistoryTab } from "./HistoryTab";
 import { PairCompare } from "./PairCompare";
-import { flyNow } from "../scene/simulation";
+import { finalVelocities, flyNow, resultOutdated } from "../scene/simulation";
 import { useRuns } from "../state/runs";
 import { DetectorTab } from "./DetectorTab";
 import { currentFigure, endStatesCsv, exportStem, figurePng, figureSvg, saveFile, traceCsv, viewportPng } from "./exporters";
@@ -73,6 +73,13 @@ export function ResultsPanel() {
         </div>
         {/* Badges first: on a narrow header the name and the count give way before them. */}
         <div className={styles.context}>
+          {resultOutdated(o) && (
+            <span className={styles.outdated} data-testid="results-outdated">
+              <Badge tone="warning" title={t("results.outdated.title")}>
+                {t("results.outdated")}
+              </Badge>
+            </span>
+          )}
           {o.flight.stored && (
             <>
               <Badge tone="info" title={t("results.stored.title")}>
@@ -234,7 +241,7 @@ function ExportMenu({ o }: { o: PaObject }) {
           <MenuItem icon={<FileSpreadsheet />} hint="CSV" onClick={act(async () => {
               const flight = o.flight.result!;
               // Flight packets leave the final velocities out; the native core keeps them per flight.
-              const velocity = await flightVelocities(o.id, flight.header.token).catch((err: unknown) => {
+              const velocity = await finalVelocities(o).catch((err: unknown) => {
                 const m = errorMessage(backendError(err));
                 throw new Error(t(m.key, m.params));
               });

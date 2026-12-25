@@ -400,3 +400,55 @@ fn a_voltage_ramp_is_not_a_static_beam_field() {
     let error = fly_beam(&field, &[p], &options(0.001, 0.5)).err().unwrap();
     assert_eq!(error.0, "beam mode requires a static external field");
 }
+
+#[test]
+fn turning_follower_detects_the_first_plane_crossing() {
+    // Transverse y(t) = 0.75 - 2t + t²: crosses zero at t=0.5 and t=1.5.
+    let field = AnalyticField(|_, _| FieldSample {
+        electric_v_per_mm: [0.0, 2.0 / ELECTRIC_ACCELERATION, 0.0],
+        ..Default::default()
+    });
+    let p = [
+        particle([0.0, 5.0, 0.0], [10.0, 0.0, 0.0], 0.0, 0.0),
+        particle([0.0, 0.75, 0.0], [10.0, -2.0, 0.0], 0.0, 1.0),
+    ];
+    let mut o = options(2.0, 2.0);
+    o.flight.stop_plane = Some(simrep_fly::StopPlane {
+        axis: 1,
+        coordinate_mm: 0.0,
+    });
+    let report = fly_beam(&field, &p, &o).unwrap();
+    assert_eq!(
+        report.terminations[1],
+        BeamTermination::Flight(SplatReason::StopPlane)
+    );
+    assert!((report.ensemble.results[1].tof_us - 0.5).abs() < 1e-8);
+    assert_eq!(
+        report.ensemble.results[0].splat_reason,
+        SplatReason::TimeLimit
+    );
+}
+
+#[test]
+fn follower_ahead_within_the_position_tolerance_stays_in_the_beam() {
+    let field = AnalyticField(|_, _| FieldSample::default());
+    for (ahead, tolerance) in [(5e-13, 1e-12), (1e-8, 1e-6)] {
+        let p = [
+            particle([0.0; 3], [2.0, 0.0, 0.0], 0.0, 0.0),
+            particle([ahead, 1.0, 0.0], [1.0, 0.0, 0.0], 0.0, 1.0),
+        ];
+        let mut o = options(0.1, 1.0);
+        o.flight.position_tolerance_mm = tolerance;
+        o.flight.stop_plane = Some(simrep_fly::StopPlane {
+            axis: 0,
+            coordinate_mm: 1.5,
+        });
+        let report = fly_beam(&field, &p, &o).unwrap();
+        assert_eq!(
+            report.terminations[1],
+            BeamTermination::Flight(SplatReason::StopPlane),
+            "ahead {ahead}"
+        );
+        assert!((report.ensemble.results[1].tof_us - 1.5).abs() < 2.0 * tolerance);
+    }
+}

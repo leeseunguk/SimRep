@@ -109,8 +109,23 @@ Galerkin hierarchy per solve, and that per-step computation is timed.
 
 The correction is zero at conductor nodes; adding it to the external field
 therefore retains the prescribed electrode voltage. Nodal central differences
-give E; at unmasked mirror faces the normal E is exactly zero. CIC gathers E
-with the same shape weights as deposition. Cloud fractions overlapping a
+give E; at unmasked mirror faces the normal E is exactly zero. A conductor node
+with exactly one vacuum neighbour along an axis uses the one-sided difference
+into that vacuum, so the surface field does not depend on conductor thickness.
+(A plate one node thick with vacuum on both sides still averages its two
+surface fields.) CIC gathers E
+with the same shape weights as deposition, except along r in cylindrical
+meshes. There, deposition uses Ruyten's radial weights
+(J. Comput. Phys. 105, 224, 1993): they conserve charge and reproduce a uniform
+density exactly in the annular dual volumes, whereas weights linear in r give
+4/3 of it on the axis. Gathering stays linear in r, which is exact for a
+uniform beam's E proportional to r.
+
+Away from conductors the Cartesian self-force cancels and pair forces are
+reciprocal. Within one cell of a conductor surface neither holds, because the
+gather uses the one-sided surface field; the self-force there is the resolved
+part of the image attraction, not the exact `1/(4 d^2)` image force. Refine the
+mesh if that region matters. Cloud fractions overlapping a
 Dirichlet node are absorbed into that conductor, not renormalized into vacuum.
 The mesh must cover all live particles, including their force-time drift.
 Use a suitably resolved mask and perform mesh as well as time refinement.
@@ -216,7 +231,8 @@ The physical assumptions are explicit:
   rejected. This single pass does not iterate trajectories and Poisson fields
   to a self-consistent steady state; that is a future, distinct model.
 * A follower that cannot cross forward (including >90-degree divergence) gets
-  `BeamTermination::Diverged`. The remaining beam continues with unchanged
+  `BeamTermination::Diverged`. A follower ahead of the next plane by no more
+  than `position_tolerance_mm` waits for that plane instead. The remaining beam continues with unchanged
   weights. If the leader stops, all surviving followers stop on its last plane,
   regardless of their unequal TOFs. `BeamReport.terminations` distinguishes
   `LeaderStopped`/`Diverged` from physical splats without changing independent

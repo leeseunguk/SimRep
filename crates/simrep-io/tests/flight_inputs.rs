@@ -519,3 +519,39 @@ fn read_particles_dispatches_extensions_and_rejects_legacy_formats() {
         ErrorKind::InvalidData
     );
 }
+
+/// SIMION's FLY2 manual samples built-in distributions by calling them.
+#[test]
+fn fly2_distribution_objects_are_callable() {
+    let fixture = Fixture::new();
+    let path = fixture.path("callable.fly2");
+    std::fs::write(
+        &path,
+        "local gd = gaussian_distribution{mean = 5, stdev = 1}
+         local gaus = gaussian3d_distribution{mean=vector(0,0,0), stdev=vector(1,1,1)}
+         local seq = arithmetic_sequence{first=10, step=2, n=3}
+         local pos = gaus()
+         particles {
+           standard_beam {n=2000, position=distribution(function()
+             local x = gd()
+             return vector(x, 2*x+1, 0)
+           end)},
+           standard_beam {n=1, position=vector(pos[1],pos[2],pos[3]),
+                          direction=vector(seq(), seq(), seq())}
+         }",
+    )
+    .unwrap();
+    let particles = read_particles(&path).unwrap();
+    assert_eq!(particles.len(), 2001);
+    let correlated = &particles[..2000];
+    for p in correlated {
+        close(&[p.position_mm[1]], &[2.0 * p.position_mm[0] + 1.0]);
+    }
+    let mean = correlated.iter().map(|p| p.position_mm[0]).sum::<f64>() / 2000.0;
+    assert!((mean - 5.0).abs() < 0.15, "{mean}");
+    let norm = (100.0f64 + 144.0 + 196.0).sqrt();
+    close(
+        &particles[2000].direction,
+        &[10.0 / norm, 12.0 / norm, 14.0 / norm],
+    );
+}

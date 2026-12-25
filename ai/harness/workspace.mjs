@@ -10,7 +10,14 @@ export async function inspectWorkspace(root) {
   const files = []
   let visited = 0, truncated = false
   async function visit(directory, depth) {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
+    let entries
+    try { entries = await readdir(directory, { withFileTypes: true }) } catch (error) {
+      // A folder below the root that cannot be read (permissions, just deleted) is left out.
+      if (depth === 0) throw error
+      truncated = true
+      return
+    }
+    for (const entry of entries) {
       if (++visited > 2000 || files.length >= 150) { truncated = true; return }
       const absolute = path.join(directory, entry.name)
       if (entry.isDirectory() && depth < 3 && !SKIP.has(entry.name)) await visit(absolute, depth + 1)

@@ -122,7 +122,10 @@ mu0/(4 pi) = 1 gauss mm/A.
 `MagneticPa::new(array, ng)` requires magnetic PA metadata. `ng` comes from
 `simrep_io::read_pa(path)?.ng`; it is not stored in `PotentialArray`. The field
 is `B = -ng grad(phi)` in the PA's unscaled physical coordinates. Placement
-rescales coordinates but does not rescale B. Axes rotate the field back to the
+rescales coordinates but does not rescale B. Several arrays without explicit
+bounds form one volume on the CPU: an ion may pass between touching or
+overlapping arrays and splats outside only when it leaves all of them. The GPU
+requires explicit bounds for more than one magnetic array. Axes rotate the field back to the
 workbench. The electric and magnetic PA instances can have separate placements.
 Magnetic pole bodies occupy grid cells whose corners are all pole nodes,
 matching `simion.wb:find_at` probes and the electric flyer's staircase-PA

@@ -20,6 +20,7 @@ export async function toolGate(workspace, approve, emit) {
       res.writeHead(403); res.end(); return
     }
     let body = ''
+    req.setEncoding('utf8') // a character can be split between two chunks
     req.on('data', chunk => { body += chunk; if (body.length > 8_000_000) req.destroy() })
     req.on('end', () => {
       void (async () => {

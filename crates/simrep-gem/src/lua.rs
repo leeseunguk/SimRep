@@ -319,14 +319,18 @@ impl Runtime {
         let modern = modern(text);
         let result = (|| {
             if modern {
-                let program = translate(text)?;
+                let program = if crate::compat::enabled(text) {
+                    translate(&crate::compat::normalize(text))?
+                } else {
+                    translate(text)?
+                };
                 self.lua
                     .load(&program)
                     .set_name("GEM")
                     .exec()
                     .map_err(error)
             } else {
-                let expanded = self.preprocess(text)?;
+                let expanded = self.expand(text)?;
                 let directory = self
                     .state
                     .lock()
@@ -357,7 +361,17 @@ impl Runtime {
         Ok(nodes)
     }
 
-    pub(crate) fn preprocess(&self, text: &str) -> Result<String> {
+    /// Preprocess a legacy file, then apply its compatibility syntax.
+    pub(crate) fn expand(&self, text: &str) -> Result<String> {
+        let expanded = self.preprocess(text)?;
+        Ok(if crate::compat::enabled(text) {
+            crate::compat::normalize(&expanded)
+        } else {
+            expanded
+        })
+    }
+
+    fn preprocess(&self, text: &str) -> Result<String> {
         let output = Arc::new(Mutex::new(String::new()));
         let sink = output.clone();
         let put = self
@@ -523,10 +537,14 @@ pub(crate) fn modern(text: &str) -> bool {
                 return true;
             }
         } else {
-            pos += 1;
+            pos = next_char(text, pos);
         }
     }
     false
+}
+
+fn next_char(text: &str, pos: usize) -> usize {
+    pos + text[pos..].chars().next().map_or(1, char::len_utf8)
 }
 
 /// Find balanced delimiters, respecting Lua strings and comments.
@@ -548,7 +566,7 @@ fn matching(text: &str, start: usize, open: char, close: char) -> Result<usize> 
                 return Ok(pos);
             }
         }
-        pos += 1;
+        pos = next_char(text, pos);
     }
     Err(Error(format!("GEM Lua: unclosed '{open}'")))
 }
@@ -697,8 +715,9 @@ fn translate(text: &str) -> Result<String> {
             out.push_str(word);
             continue;
         }
-        out.push(c);
-        pos += 1;
+        let next = next_char(text, pos);
+        out.push_str(&text[pos..next]);
+        pos = next;
     }
     Ok(out)
 }

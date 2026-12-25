@@ -232,8 +232,18 @@ pub(crate) fn polygon_plane(a: [f64; 2], b: [f64; 2]) -> Point {
     plane
 }
 
+/// Turning direction of a convex polygon, `None` for any other outline.
 pub(crate) fn polygon_orientation(vertices: &[[f64; 2]]) -> Option<f64> {
     let mut sign = 0.;
+    // A star turns one way at every vertex too, but more than once around.
+    let mut turn = 0.;
+    let edge = |i: usize| {
+        let [a, b] = [
+            vertices[i % vertices.len()],
+            vertices[(i + 1) % vertices.len()],
+        ];
+        [b[0] - a[0], b[1] - a[1]]
+    };
     for i in 0..vertices.len() {
         let plane = polygon_plane(vertices[i], vertices[(i + 1) % vertices.len()]);
         let cross = dot(plane, homogeneous(vertices[(i + 2) % vertices.len()]));
@@ -243,7 +253,13 @@ pub(crate) fn polygon_orientation(vertices: &[[f64; 2]]) -> Option<f64> {
             } else if sign * cross < 0. {
                 return None;
             }
+            let [a, b] = [edge(i), edge(i + 1)];
+            turn += (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]);
         }
+    }
+    // NaN for edges at infinity, whose outlines keep the direction test alone.
+    if turn.abs() > 3. * std::f64::consts::PI {
+        return None;
     }
     (sign != 0.).then_some(sign)
 }

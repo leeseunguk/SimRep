@@ -286,6 +286,14 @@ be constant expressions or named parameters; width must be nonnegative.
 Both integrators clip steps at these known edges, using the left limit for
 an RK endpoint at an edge. Resolve smooth RF with a suitable maximum step.
 
+**Set `max_step_us` / `--max-step-us` for narrow smooth pulses.** Automatic
+step control only recognizes `sin`, `cos` and `exp` of an argument linear in
+`t`, plus `step`/`pulse` edges. Other shapes, such as the Gaussian
+`exp(-(t-5)^2/(2*s^2))`, have no inferred time scale. A slow ion in a weak field
+can then step over the entire pulse without any error or warning. Use a maximum
+step no larger than about half the pulse width (`s` here), or write a
+rectangular pulse as `pulse(t0,width)`.
+
 Frequency in Hz needs `1e-6*t`, because `t` is in microseconds:
 
 ```sh

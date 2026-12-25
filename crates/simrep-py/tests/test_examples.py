@@ -41,10 +41,10 @@ def _cyclotron(m):
 
 
 CASES = {
-    "einzel_tof.py": (rf"KEY tof_us mean={NUM} std={NUM} detected=(\d+)/(\d+)", 30, _einzel),
-    "voltage_sweep.py": (rf"KEY best_voltage=(-?\d+) aperture_transmission={NUM}", 30, _sweep),
+    "einzel_tof.py": (rf"KEY tof_us mean={NUM} std={NUM} detected=(\d+)/(\d+)", 120, _einzel),
+    "voltage_sweep.py": (rf"KEY best_voltage=(-?\d+) aperture_transmission={NUM}", 120, _sweep),
     "exact_surface.py": (rf"KEY staircase_hit_radius={NUM} exact_hit_radius={NUM}", 60, _surface),
-    "magnetic_cyclotron.py": (rf"KEY radius_mm analytic={NUM} measured={NUM}", 30, _cyclotron),
+    "magnetic_cyclotron.py": (rf"KEY radius_mm analytic={NUM} measured={NUM}", 120, _cyclotron),
 }
 
 

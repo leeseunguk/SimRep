@@ -5,9 +5,10 @@ import { activeArray } from "../results/store";
 import { deviceLabel, type DeviceInfo } from "../scene/backend";
 import { electrodeName, paElectrodes } from "../scene/electrodes";
 import { paKind } from "../scene/pa";
+import { flown, resultOutdated } from "../scene/simulation";
 import { projectTitle } from "../state/project";
-import { flatten, FLIGHT_TOLERANCES } from "../state/runFormat";
-import { listRuns, loadRun, type StoredRun } from "../state/runs";
+import { flatten, FLIGHT_TOLERANCES, MAX_RUN_CAP_MB } from "../state/runFormat";
+import { listRuns, loadRun, useRuns, type StoredRun } from "../state/runs";
 import { useApp, type PaObject } from "../state/store";
 import { captureViewport } from "../viewport/viewState";
 import type { ArraySummary, ReportModel, RunColumn, SettingsSummary, TranscriptItem } from "./model";
@@ -109,7 +110,7 @@ function warnings(o: PaObject | null, runs: StoredRun[]): Message[] {
     if (r.stored.dropped)
       out.push({
         key: "report.warn.runDropped",
-        params: { label: runLabel(app.lang, r), detail: { key: r.stored.dropped === "trajectories" ? "log.runTrajectoriesDropped" : "log.runResultsDropped", params: { cap: Math.round(r.stored.bytes / 1048576) } } },
+        params: { label: runLabel(app.lang, r), detail: { key: r.stored.dropped === "trajectories" ? "log.runTrajectoriesDropped" : r.stored.dropped === "memory" ? "runs.droppedMemory" : "log.runResultsDropped", params: { cap: Math.min(MAX_RUN_CAP_MB, useRuns.getState().config.capMb) } } },
       });
   }
   // Everything the log reported as a warning or error (gap checks, sampling, missing files, ...).
@@ -153,19 +154,30 @@ async function runColumn(r: StoredRun): Promise<RunColumn | null> {
 
 export async function collectReport(opts: CollectOptions): Promise<ReportModel> {
   const app = useApp.getState();
-  const o = reportArray();
+  const now = reportArray();
+  // The settings its results were flown with, not those edited since.
+  const o = now && flown(now);
   const all = await listRuns();
   const picked = opts.runIds.map((id) => all.find((r) => r.id === id)).filter((r): r is StoredRun => !!r);
   const runs = (await Promise.all(picked.map(runColumn))).filter((r): r is RunColumn => r !== null);
 
   let results: ResultSummary | null = null;
+  const notes: Message[] = [];
+  // Stored results next to the array and settings as they are now.
+  const standsIn = ({ label }: RunColumn) => void (o && notes.push({ key: "report.warn.storedSettings", params: { label } }));
   const f = o?.flight.result;
-  if (f) results = summarize(f.header, runOf(f), null, { kind: "current" });
-  else if (runs[0]) results = runs[0].summary;
+  if (f) {
+    results = summarize(f.header, runOf(f), null, { kind: "current" });
+    if (resultOutdated(now!)) notes.push({ key: "report.warn.outdated" });
+  } else if (runs[0]) {
+    results = runs[0].summary;
+    standsIn(runs[0]);
+  }
   else if (all[0]) {
     // No flight in memory: the newest stored run stands in.
     const c = await runColumn(all[0]);
     results = c?.summary ?? null;
+    if (c) standsIn(c);
   }
 
   return {
@@ -180,7 +192,7 @@ export async function collectReport(opts: CollectOptions): Promise<ReportModel> 
     results,
     view3d: opts.include3d ? await snapshot() : null,
     runs,
-    warnings: warnings(o, picked),
+    warnings: [...notes, ...warnings(o, picked)],
     transcript: opts.transcript,
   };
 }

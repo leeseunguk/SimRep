@@ -145,6 +145,40 @@ pub(super) fn crossing(
         .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// Fraction of the step at which an ion turns back along `normal`, if its
+/// endpoint Hermite interpolant is behind a detector or electrode there.
+pub(super) fn turning_crossing(
+    field: &impl Field,
+    old: &ParticleState,
+    next: &ParticleState,
+    h: f64,
+    normal: Vector,
+    o: &FlightOptions,
+) -> Option<f64> {
+    let along = |v: Vector| (0..3).map(|a| normal[a] * v[a]).sum::<f64>();
+    crate::flight::detector_turns(
+        along(old.position_mm),
+        along(next.position_mm),
+        along(old.velocity_mm_per_us),
+        along(next.velocity_mm_per_us),
+        h,
+    )
+    .into_iter()
+    .filter(|t| *t > 0.0 && *t < 1.0)
+    .find(|&t| {
+        let at: Vector = std::array::from_fn(|a| {
+            let (x0, x1) = (old.position_mm[a], next.position_mm[a]);
+            let (m0, m1) = (
+                h * old.velocity_mm_per_us[a],
+                h * next.velocity_mm_per_us[a],
+            );
+            let bend = (1.0 - t) * (m0 - (x1 - x0)) - t * (m1 - (x1 - x0));
+            x0 + t * (x1 - x0) + t * (1.0 - t) * bend
+        });
+        crossing(field, old.position_mm, at, o).is_some()
+    })
+}
+
 /// Coupled ensemble, preserving input order. Existing independent fly APIs are unchanged.
 ///
 /// Positions and physical velocities are collocated at global endpoints. Drift
@@ -209,6 +243,13 @@ pub fn fly_ensemble(
     let mut observed = birth.clone();
     let mut time = 0.0;
     let mut step = o.initial_step_us.clamp(o.min_step_us, o.max_step_us);
+    // Last field edge passed without a resolvable advance of the global clock.
+    let mut edge_clock = f64::NEG_INFINITY;
+    let mut detectors = Vec::new();
+    field.detector_normals(&mut detectors);
+    if let Some(plane) = o.stop_plane {
+        detectors.push(std::array::from_fn(|a| f64::from(a == plane.axis)));
+    }
     let mut global_steps = 0;
     let mut rejected_steps = 0;
     // Runtime worker creation is preparation, not particle computation.
@@ -233,6 +274,11 @@ pub fn fly_ensemble(
                 live.push(i);
             }
         }
+        // Rounding can leave a remainder below the global clock's resolution.
+        live.retain(|&i| {
+            finished[i] = time + ((birth[i] - time) + o.duration_us) <= time;
+            !finished[i]
+        });
         if live.is_empty() {
             if pending < order.len() {
                 time = birth[order[pending]];
@@ -242,6 +288,21 @@ pub fn fly_ensemble(
         }
         if global_steps + rejected_steps >= o.max_steps {
             break;
+        }
+        // As in independent flight, an edge closer than the relative clock can
+        // resolve starts this step on its right side.
+        let mut clock = (epoch + time).max(edge_clock);
+        let mut next_edge = field.next_time_event(clock);
+        while let Some(edge) = next_edge
+            && edge > clock
+            && time + (edge - clock) == time
+        {
+            clock = edge;
+            edge_clock = edge;
+            next_edge = field.next_time_event(edge);
+            for &i in &live {
+                states[i].time_us = edge;
+            }
         }
         let mut h = step.min(o.max_step_us);
         for &i in &live {
@@ -255,8 +316,8 @@ pub fn fly_ensemble(
         if pending < order.len() {
             h = h.min(birth[order[pending]] - time);
         }
-        if let Some(edge) = field.next_time_event(epoch + time) {
-            h = h.min(edge - (epoch + time));
+        if let Some(edge) = next_edge {
+            h = h.min(edge - clock);
         }
         // Keep the force-time drift inside absorbing geometry. Acceleration
         // can still change the final crossing; that is handled after the push.
@@ -362,6 +423,25 @@ pub fn fly_ensemble(
                 crossing(field, states[i].position_mm, next.position_mm, o).map(|event| event.0)
             })
             .fold(1.0, f64::min);
+        // Both endpoints can lie on the same side of a detector that a turning
+        // ion crossed twice. Retry the global interval up to that ion's turning
+        // point; the normal event localization then sees the first crossing.
+        let turn = live
+            .iter()
+            .zip(&next_states)
+            .flat_map(|(&i, next)| {
+                let old = &states[i];
+                detectors.iter().filter_map(move |&n| {
+                    turning_crossing(field, old, next, h, n, o)
+                        .filter(|&f| f < first_crossing && time + h * f > time)
+                })
+            })
+            .fold(1.0, f64::min);
+        if turn < 1.0 - 1e-9 {
+            step = h * turn;
+            rejected_steps += 1;
+            continue;
+        }
         // Re-evaluate every force on a shortened GLOBAL interval, not just the
         // exiting particle. No survivor receives a post-splat source impulse.
         if first_crossing == 0.0 || time + h * first_crossing == time {
@@ -423,7 +503,7 @@ pub fn fly_ensemble(
                 results[i].splat_reason = reason;
             } else {
                 observed[i] = end;
-                next.time_us = epoch + end;
+                next.time_us = (epoch + end).max(edge_clock);
                 if end >= birth[i] + o.duration_us {
                     finished[i] = true;
                 }

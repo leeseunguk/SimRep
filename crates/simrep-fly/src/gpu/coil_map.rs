@@ -22,7 +22,28 @@ pub(super) fn append(
     if spacing <= 0.0 || !spacing.is_finite() {
         return Err("coil map spacing must be finite and positive".into());
     }
-    let domains = plan.build(&magnetic.coils, spacing)?;
+    // Upload only rectangles passing the CPU map's acceptance gate. Points
+    // outside the uploaded blocks use the exact Biot-Savart sum in the shader.
+    let mut domains = plan.build(&magnetic.coils, spacing)?;
+    let mut block = 0;
+    domains.retain(|domain| {
+        let sampled: Vec<_> = domain
+            .probes()
+            .into_iter()
+            .map(|q| [0, 1].map(|component| domain.grid_sample(component, q)))
+            .collect();
+        let calibration = domain.calibrate(&plan, &magnetic.coils, &sampled);
+        let (dx, dr) = (domain.spacing[0], domain.spacing[1]);
+        eprintln!(
+            "COIL_MAP_CALIBRATION,block={block},dx_mm={dx:.9},dr_mm={dr:.9},nodes={},probes=512,sampled_max_abs_gauss={:.12e},sampled_max_relative={:.12e},accepted={}",
+            calibration.nodes,
+            calibration.max_absolute_gauss,
+            calibration.max_relative,
+            calibration.accepted
+        );
+        block += 1;
+        calibration.accepted
+    });
     let base = u32::try_from(data.len())?;
     let header = data.len();
     data.resize(header + 7 + 12 * domains.len(), 0.0);
@@ -39,7 +60,6 @@ pub(super) fn append(
             domain.spacing[0],
             domain.spacing[1],
         ]);
-        let mut sampled = vec![[0.0; 2]; 512];
         for component in 0..2 {
             let (cells, degrees, coefficients) = domain.physics_data(component);
             data[meta + 4] = cells[0] as f64;
@@ -50,16 +70,7 @@ pub(super) fn append(
             data[meta + 8 + component * 2] = f64::from(offset & 0xffff);
             data[meta + 9 + component * 2] = f64::from(offset >> 16);
             data.extend(coefficients.iter().copied());
-            for (sample, q) in sampled.iter_mut().zip(domain.probes()) {
-                sample[component] = domain.grid_sample(component, q);
-            }
         }
-        let calibration = domain.calibrate(&plan, &magnetic.coils, &sampled);
-        let (dx, dr) = (domain.spacing[0], domain.spacing[1]);
-        eprintln!(
-            "COIL_MAP_CALIBRATION,block={block},dx_mm={dx:.9},dr_mm={dr:.9},nodes={},probes=512,sampled_max_abs_gauss={:.12e},sampled_max_relative={:.12e}",
-            calibration.nodes, calibration.max_absolute_gauss, calibration.max_relative
-        );
     }
     Ok(base)
 }

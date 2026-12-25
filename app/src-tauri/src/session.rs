@@ -8,8 +8,7 @@
 //! against those exact electrode surfaces (`Session::exact`, the same sidecar `simrep fly` picks up).
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{self, BufReader};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -42,6 +41,13 @@ pub struct AppState {
 impl AppState {
     pub fn insert(&self, id: String, session: Arc<Session>) {
         self.sessions.lock().unwrap().insert(id, session);
+    }
+
+    /// Replaces an open session; one closed meanwhile stays closed.
+    pub fn replace(&self, id: &str, session: Arc<Session>) {
+        if let Some(open) = self.sessions.lock().unwrap().get_mut(id) {
+            *open = session;
+        }
     }
 
     pub fn remove(&self, id: &str) {
@@ -370,8 +376,16 @@ impl Session {
             match cache.as_ref().filter(|s| s.key == key) {
                 Some(s) => s.model.clone(),
                 None => {
-                    let reader = BufReader::new(File::open(&path).map_err(|e| invalid(&e))?);
-                    let model = SurfaceModel::from_reader(reader)
+                    let bytes = std::fs::read(&path).map_err(|e| invalid(&e))?;
+                    // A sidecar left over from an edited geometry would stop ions on old surfaces.
+                    simrep_gem::check_cuts_sidecar(
+                        &mut serde_json::Deserializer::from_slice(&bytes),
+                        &name,
+                        &self.file,
+                        &file_name(&self.path),
+                    )
+                    .map_err(|e| invalid(&e))?;
+                    let model = SurfaceModel::from_reader(bytes.as_slice())
                         .map_err(|e| invalid(&e))?
                         .with_tolerance(tolerance)
                         .map_err(|e| invalid(&e))?;

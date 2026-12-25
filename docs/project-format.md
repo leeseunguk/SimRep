@@ -65,7 +65,7 @@ time. Each run folder has these files:
 | `settingsHash` | SHA-256 of the canonical JSON (sorted keys) of `settings.inputs`, with the PA path left out |
 | `metrics` | `ions`, `arrivals`, `tof {n, min, max, mean, std}`, `keMean`, `splats` (surface key to count, e.g. `wall:+x`, `electrode:2`), `computeMs` |
 | `header` | The flight header as the native core sent it |
-| `stored` | `{results, trajectories, velocities, bytes, dropped: null \| "trajectories" \| "results"}` |
+| `stored` | `{results, trajectories, velocities, bytes, dropped: null \| "trajectories" \| "results" \| "memory"}`; `trajectories` and `results` were left out by the size cap, `memory` means the run was made in an unsaved project and its data had left the memory (12 newest runs) before the first save |
 | `plots` | `histogram` (TOF of landed ions: `lo`, `hi`, `counts`) and `detectorMap` (density on the most-hit surface: `axes`, `x`, `y`, `nx`, `ny`, `counts`, row 0 = low y; square cells, 48 across the longer side, the shorter side at least a third of it so a flat pattern stays visible). Readers can show a run from these without its binary files. |
 
 Binary files are little endian with a 16-byte header:

@@ -4,6 +4,8 @@
 //! source without includes. Rasterization is independent of PA serialization;
 //! [`Gem::rasterize`] returns a `simrep_io::PaFile`.
 
+mod compat;
+mod cuts;
 pub mod geometry;
 #[cfg(feature = "lua")]
 mod lua;
@@ -14,6 +16,7 @@ mod parser;
 mod raster;
 mod stl;
 mod surface;
+pub use cuts::check_cuts_sidecar;
 pub use surface::SurfaceOffsets;
 
 use std::fmt;
@@ -538,7 +541,9 @@ impl Gem {
         let compute_time = start.elapsed();
         #[cfg(target_arch = "wasm32")]
         let compute_time = Duration::ZERO;
+        let peak = array.potentials.iter().fold(0_f64, |m, v| m.max(v.abs()));
         let mut pa = PaFile::new(array);
+        pa.fit_max_voltage(peak);
         pa.ng = self.ng;
         Ok(Rasterized {
             pa,
@@ -555,6 +560,7 @@ fn compile(mut nodes: Vec<Node>) -> Result<Gem> {
     if nodes.first().is_none_or(|n| n.name != "pa_define") {
         return Err(Error("pa_define must precede geometry instructions".into()));
     }
+    check_parameters(&nodes)?;
     let definition = nodes.remove(0);
     let n = &definition;
     for key in n.named.keys() {
@@ -727,6 +733,51 @@ fn compile(mut nodes: Vec<Node>) -> Result<Gem> {
     };
     base(&nodes, true, 0., &mut gem.fills)?;
     Ok(gem)
+}
+
+/// Largest parameter count accepted by SIMION 2024 `gem2pa` for a command.
+fn parameter_limit(node: &Node) -> Option<usize> {
+    let name = node.name.as_str();
+    Some(match name {
+        "pa_define" => 12,
+        "locate" | "project" | "project_it" | "transform" => 10,
+        "scale" | "parabola" => 3,
+        "rotate_x" | "rotate_y" | "rotate_z" | "shape" => 1,
+        "revolve_xy" | "revolve_yz" | "revolve_zx" | "extrude_xy" | "extrude_yz" | "extrude_zx" => {
+            2
+        }
+        "circle" | "ellipse" | "hyperbola" => 4,
+        "half_space" if matches!(node.args.first(), Some(Value::Text(_))) => 2,
+        "sphere" | "ellipsoid" | "cylinder" | "half_space" => 6,
+        "cylinder3d" => 7,
+        _ if name.contains("box") => {
+            if name.ends_with("3d") {
+                6
+            } else {
+                4
+            }
+        }
+        _ if electrode(name).is_some() || is_fill(name) && name.starts_with("rotate_") => 1,
+        _ if within(name).is_some() || is_fill(name) => 0,
+        _ => return None,
+    })
+}
+
+fn check_parameters(nodes: &[Node]) -> Result<()> {
+    for node in nodes {
+        if let Some(limit) = parameter_limit(node)
+            && node.args.len() > limit
+        {
+            return Err(Error(format!(
+                "line {}: too many parameters for '{}': {} given, at most {limit} allowed",
+                node.line,
+                node.name,
+                node.args.len()
+            )));
+        }
+        check_parameters(&node.children)?;
+    }
+    Ok(())
 }
 
 fn electrode(name: &str) -> Option<bool> {

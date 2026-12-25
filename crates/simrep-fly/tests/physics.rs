@@ -475,3 +475,87 @@ fn sds_runtime_icdf_transport_and_exact_drift() {
     ];
     assert!(difference(result.final_state.position_mm, expected_p) < 1e-10);
 }
+
+#[test]
+fn launch_from_a_magnetic_pole_departs_through_the_combined_field() {
+    let mut pa = PotentialArray::new(9, 3, 1);
+    pa.field_type = FieldType::Magnetic;
+    for y in 0..3 {
+        for x in 0..3 {
+            pa.electrodes[y * 9 + x] = true;
+        }
+    }
+    let pole = MagneticPa::new(pa.clone(), 1.0).unwrap();
+    let combined = MagneticField {
+        arrays: vec![MagneticPa::new(pa, 1.0).unwrap()],
+        ..Default::default()
+    };
+    // Straight neutral flight from x=1.9 to the PA edge at x=8: TOF 6.1 us.
+    let ion = [Particle::new(1.0, 0.0, [1.9, 1.0, 0.0], [1.0, 0.0, 0.0], 0.0).unwrap()];
+    let options = FlightOptions {
+        duration_us: 20.0,
+        ..Default::default()
+    };
+    let expected = simrep_fly::fly_many_from_electrode(&pole, &ion, &options).unwrap();
+    assert!((expected[0].tof_us - 6.1).abs() < 1e-9, "{expected:?}");
+    let prepared = combined.prepare_coil_map(None).unwrap();
+    for actual in [
+        simrep_fly::fly_many_from_electrode(&combined, &ion, &options).unwrap(),
+        simrep_fly::fly_many_from_electrode(&prepared, &ion, &options).unwrap(),
+    ] {
+        assert_eq!(actual[0].splat_reason, expected[0].splat_reason);
+        assert!((actual[0].tof_us - 6.1).abs() < 1e-9, "{actual:?}");
+    }
+}
+
+#[test]
+fn unbounded_magnetic_arrays_form_one_workbench_volume() {
+    let pa = |origin: f64, pole: Option<usize>| {
+        let mut a = PotentialArray::new(9, 3, 1);
+        a.field_type = FieldType::Magnetic;
+        for (i, metal) in a.electrodes.iter_mut().enumerate() {
+            *metal = pole.is_some_and(|x| i % 9 >= x && i % 9 <= x + 1);
+        }
+        MagneticPa::placed(
+            a,
+            1.0,
+            [origin, 0.0, 0.0],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            1.0,
+            None,
+        )
+        .unwrap()
+    };
+    // Neutral ion at 1 mm/us from x=1: the TOF is the distance.
+    let ion = Particle::new(1.0, 0.0, [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], 0.0).unwrap();
+    let electrode = SplatReason::Electrode { index: 13 };
+    for (arrays, tof, reason) in [
+        // Adjacent, overlapping, listed backwards, then with a real gap.
+        (vec![pa(0.0, None), pa(8.0, None)], 15.0, None),
+        (vec![pa(0.0, None), pa(5.0, None)], 12.0, None),
+        (vec![pa(8.0, None), pa(0.0, None)], 15.0, None),
+        (vec![pa(0.0, None), pa(9.0, None)], 7.0, None),
+        // A pole in the array entered mid-flight.
+        (vec![pa(0.0, None), pa(8.0, Some(4))], 11.0, Some(electrode)),
+    ] {
+        let field = MagneticField {
+            arrays,
+            ..Default::default()
+        };
+        for max_step_us in [0.7, 40.0] {
+            let r = fly(
+                &field,
+                &ion,
+                &FlightOptions {
+                    duration_us: 40.0,
+                    initial_step_us: max_step_us,
+                    max_step_us,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(r.splat_reason, reason.unwrap_or(SplatReason::OutsideGrid));
+            assert!((r.tof_us - tof).abs() < 1e-8, "{r:?}, expected {tof}");
+        }
+    }
+}

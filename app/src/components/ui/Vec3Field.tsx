@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import fieldStyles from "./Field.module.css";
 import styles from "./inputs.module.css";
 import { cancelEscape } from "../../state/escape";
+import { parseNumber } from "./parseNumber";
 
 type Vec3 = [number, number, number];
 const AXES = ["X", "Y", "Z"] as const;
@@ -14,9 +15,10 @@ function Component({ axis, name, value, step, onCommit }: { axis: string; name: 
     if (!editing.current) setText(String(value));
   }, [value]);
   const commit = () => {
+    if (!editing.current) return; // Escape: `text` is still what was typed
     editing.current = false;
-    const v = Number(text.replace(",", "."));
-    if (Number.isFinite(v)) onCommit(v);
+    const v = parseNumber(text);
+    if (v !== null) onCommit(v);
     else setText(String(value));
   };
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {

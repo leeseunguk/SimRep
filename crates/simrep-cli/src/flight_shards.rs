@@ -252,6 +252,27 @@ pub struct TrajectoryFile {
     pub sha256: String,
 }
 
+/// Whether two spellings name one file, including one that does not exist yet.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| {
+        fs::canonicalize(path).ok().or_else(|| {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let parent = fs::canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
+            Some(parent.join(path.file_name()?))
+        })
+    };
+    a == b || resolve(a).is_some_and(|a| resolve(b).is_some_and(|b| a == b))
+}
+
+/// Remove an earlier run's sidecar once its CSV has been replaced.
+pub fn remove_stale_metadata(path: &Path) -> GpuResult<()> {
+    let path = sidecar(path);
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub fn write_metadata(path: &Path, metadata: &FlightFile) -> GpuResult<()> {
     let path = sidecar(path);
     let bytes = serde_json::to_vec_pretty(metadata)?;
@@ -303,8 +324,9 @@ pub fn merge(options: MergeOptions) -> GpuResult<()> {
     let mut compute_max = 0.0_f64;
     let mut prep_sum = 0.0;
     let mut has_trajectories = None;
+    let trajectory_output = options.output.with_extension("trajectories.csv");
     for path in &options.inputs {
-        if *path == options.output {
+        if same_file(path, &options.output) {
             return Err("merge-flights output must not overwrite an input".into());
         }
         let metadata: FlightFile = serde_json::from_slice(&fs::read(sidecar(path))?)?;
@@ -372,6 +394,11 @@ pub fn merge(options: MergeOptions) -> GpuResult<()> {
                 .parent()
                 .unwrap_or(Path::new("."))
                 .join(trajectory.file);
+            if same_file(&trajectory_path, &trajectory_output)
+                || same_file(&trajectory_path, &options.output)
+            {
+                return Err("merge-flights output must not overwrite a shard trajectory".into());
+            }
             let bytes = fs::read(trajectory_path)?;
             if sha256(&bytes) != trajectory.sha256 {
                 return Err("merge-flights trajectory checksum mismatch".into());
@@ -450,8 +477,8 @@ pub fn merge(options: MergeOptions) -> GpuResult<()> {
     summary["prep_ms"] = json!(prep_sum);
     summary["output_paths"] = json!([options.output, sidecar(&options.output)]);
     let trajectory = if has_trajectories == Some(true) {
-        let output = options.output.with_extension("trajectories.csv");
-        if options.inputs.contains(&output) {
+        let output = trajectory_output;
+        if options.inputs.iter().any(|path| same_file(path, &output)) {
             return Err("merge-flights trajectory output must not overwrite an input".into());
         }
         let mut csv = format!("{TRAJECTORY_HEADER}\n");

@@ -8,6 +8,7 @@ import {
   deviceLabel,
   errorMessage,
   fastAdjust,
+  flightVelocities,
   fly,
   refineCancel,
   reasonMessage,
@@ -22,6 +23,7 @@ import { computeLabels } from "./electrodes";
 import { DEFAULT_DRAWN, directionOf, parseFlight, type Flight } from "./flight";
 import { buildPaSurface, formatOfName, voltagesOf } from "./importPa";
 import { parsePacket, parsePotentialsPacket, type PaGrid, type PaInfo } from "./pa";
+import { writeAsking } from "./overwrite";
 import { isIdentity } from "./placement";
 
 /**
@@ -49,6 +51,8 @@ if (isTauri()) {
     const before = new Map(prev.objects.map((o) => [o.id, o]));
     for (const o of s.objects) {
       const p = before.get(o.id);
+      // Not through `loading`: the undo of a removal. Applied after the undo itself.
+      if (o.kind === "pa" && !p) queueMicrotask(() => catchUp(o.id));
       if (o.kind !== "pa" || p?.kind !== "pa" || o === p) continue;
       // A relabel (refine result) brings its own field; only user voltages need a fast adjust.
       const voltages = o.fast?.state === "ready" && o.fast === p.fast && !sameRecord(o.voltages, p.voltages);
@@ -67,6 +71,29 @@ function range(values: Float32Array): [number, number] {
     if (v > max) max = v;
   }
   return [min, max];
+}
+
+// ------------------------------------------------------------------- undo of an array's removal
+
+/** Refines the native core is running, and the last messages of those whose array was removed meanwhile. */
+const refines = new Map<string, { job: number | null; missed: (RefineMessage | ArrayBuffer)[] }>();
+/** Flights started with the Fly button that have not ended. */
+const flying = new Map<string, number>();
+/** Removed arrays whose newest field or live flight could not be shown. */
+const missedLive = new Set<string>();
+
+/** A removed array is back as it was: what ended meanwhile would otherwise look running forever. */
+function catchUp(id: string) {
+  if (!pa(id)) return;
+  const refine = refines.get(id);
+  if (refine) {
+    const { job, missed } = refine;
+    if (job !== null) quietly(() => patchRefine(id, () => ({ job })));
+    refine.missed = [];
+    for (const m of missed) onRefineMessage(id, "", false, m, true);
+  }
+  if (!flying.has(id)) quietly(() => useApp.getState().updatePa(id, (o) => (o.flight.status === "running" ? { flight: { ...o.flight, status: o.flight.result ? "done" : "idle" } } : {})));
+  if (missedLive.delete(id)) scheduleLive(id, { voltages: pa(id)?.fast?.state === "ready", ions: true });
 }
 
 // ----------------------------------------------------------------------------- electrode surface
@@ -151,10 +178,18 @@ function restoreOriginal(id: string) {
   useApp.getState().updatePa(id, (o) => (o.refine?.original ? { info: o.refine.original.info, grid: o.refine.original.grid } : {}));
 }
 
-function onRefineMessage(id: string, name: string, notify: boolean, m: RefineMessage | ArrayBuffer) {
-  const app = useApp.getState();
+const packetMagic = (m: ArrayBuffer) => String.fromCharCode(...new Uint8Array(m, 0, 4));
+
+/** `replay`: a message that came while the array was removed (it was logged then). */
+function onRefineMessage(id: string, name: string, notify: boolean, m: RefineMessage | ArrayBuffer, replay = false) {
+  const store = useApp.getState();
+  const app = replay ? { ...store, log: () => {}, toast: () => {} } : store;
+  const refine = refines.get(id);
+  const ends = !(m instanceof ArrayBuffer) && (m.type === "done" || m.type === "cancelled" || m.type === "error");
+  if (refine && !pa(id) && (ends || (m instanceof ArrayBuffer && packetMagic(m) === "SPA1"))) refine.missed.push(m);
+  else if (ends) refines.delete(id);
   if (m instanceof ArrayBuffer) {
-    const magic = String.fromCharCode(...new Uint8Array(m, 0, 4));
+    const magic = packetMagic(m);
     if (magic === "SPV1") {
       // Progressive preview of the solution being refined (same grid, new potentials).
       const potentials = new Float32Array(m, 8);
@@ -214,8 +249,11 @@ function onRefineMessage(id: string, name: string, notify: boolean, m: RefineMes
   }
 }
 
-/** `notify`: toast on success (template setup reports once at its end instead). */
-export async function startRefine(id: string, device: RefineDevice, notify = true, voltages: [number, number][] = []) {
+/**
+ * `notify`: toast on success (template setup reports once at its end instead). `confirmed`: existing
+ * files the user already agreed to replace; about any other the user is asked.
+ */
+export async function startRefine(id: string, device: RefineDevice, notify = true, voltages: [number, number][] = [], confirmed: string[] = []) {
   const o = pa(id);
   if (!o || o.refine?.status === "running" || o.refine?.status === "starting") return;
   const app = useApp.getState();
@@ -240,11 +278,21 @@ export async function startRefine(id: string, device: RefineDevice, notify = tru
     // Show equipotential lines as the field forms.
     slice: { ...o.slice, contours: true },
   })));
+  refines.set(id, { job: null, missed: [] });
   try {
-    const job = await refineStart(id, o.outputDir, device, (m) => onRefineMessage(id, name, notify, m), voltages);
+    const started = await writeAsking((overwrite) => refineStart(id, o.outputDir, device, (m) => onRefineMessage(id, name, notify, m), voltages, overwrite), { confirmed });
+    if (!started) {
+      refines.delete(id);
+      quietly(() => app.updatePa(id, () => ({ refine: null, slice: o.slice })));
+      return;
+    }
+    const job = started.value;
+    const refine = refines.get(id);
+    if (refine) refine.job = job;
     patchRefine(id, (r) => (r.status === "starting" || r.status === "running" ? { job } : {}));
   } catch (err) {
     const e = backendError(err);
+    refines.delete(id);
     app.updatePa(id, () => ({ refine: null }));
     const reason = refineFailure(e);
     app.log("error", { key: "log.refineFailed", params: { file: name, reason } });
@@ -296,6 +344,45 @@ export function flyRequest(o: PaObject): FlyRequest {
   };
 }
 
+/** What each flight was flown with: its request and the array settings that made it. */
+type FlownWith = Pick<PaObject, "source" | "voltages">;
+const requests = new WeakMap<Flight, FlownWith & { request: FlyRequest }>();
+export const setRequestOf = (flight: Flight, request: FlyRequest, { source, voltages }: FlownWith) => void requests.set(flight, { request, source, voltages });
+
+/**
+ * The request of the flight the array shows: traces and trajectory exports follow the shown
+ * result, not settings edited since (live re-flying off, or not caught up yet).
+ */
+export function shownRequest(o: PaObject): FlyRequest {
+  return (o.flight.result && requests.get(o.flight.result)?.request) ?? flyRequest(o);
+}
+
+/** The array with the ion source and voltages its shown flight was flown with. */
+export function flown(o: PaObject): PaObject {
+  const was = o.flight.result && requests.get(o.flight.result);
+  return was ? { ...o, source: was.source, voltages: was.voltages } : o;
+}
+
+/**
+ * True when the shown flight was flown with other inputs than the array has now. (How many paths
+ * are drawn does not change a flight; a new field drops the result; an ion file edited on disk
+ * keeps its path and is not noticed.)
+ */
+export function resultOutdated(o: PaObject): boolean {
+  if (!o.flight.result) return false;
+  const inputs = (r: FlyRequest) => JSON.stringify({ ...r, id: null, draw: null });
+  return inputs(shownRequest(o)) !== inputs(flyRequest(o));
+}
+
+/** Final vx, vy, vz mm/us per ion of the flight the array shows. */
+export async function finalVelocities(o: PaObject): Promise<Float64Array> {
+  const flight = o.flight.result;
+  if (flight?.velocities) return flight.velocities;
+  // A stored run's token is from another session, where it named another flight.
+  if (!flight || o.flight.stored) throw { code: "export", detail: "flightExpired", reason: { code: "flightExpired" } } satisfies BackendError;
+  return flightVelocities(o.id, flight.header.token);
+}
+
 /** Why an array cannot be flown yet (null = ready). */
 export function flyBlocker(o: PaObject): Message | null {
   if (!simulationAvailable()) return { key: "sim.desktopOnly" };
@@ -331,16 +418,24 @@ export async function flyNow(id: string, live = false) {
   if (!o || flyBlocker(o)) return;
   const app = useApp.getState();
   const seq = ++flySeq;
-  if (!live) app.updatePa(id, (p) => ({ flight: { ...p.flight, status: "running", error: null } }));
+  if (!live) {
+    flying.set(id, (flying.get(id) ?? 0) + 1);
+    app.updatePa(id, (p) => ({ flight: { ...p.flight, status: "running", error: null } }));
+  }
   const started = performance.now();
   try {
     const request = flyRequest(o);
     const result = parseFlight(await fly(request), 0);
     result.roundTripMs = performance.now() - started;
+    setRequestOf(result, request, o);
     if (!claimResult(id, seq)) return; // a newer flight's result is already shown
     app.updatePa(id, () => ({ flight: { status: "done", result, error: null } }));
     flightListener?.(id, request, result, live);
+    const now = pa(id);
+    if (!now) missedLive.add(id);
     if (!live) {
+      // Edits made during a first flight had no result to follow yet.
+      if (now && JSON.stringify(flyRequest(now)) !== JSON.stringify(request)) scheduleFly(id);
       const h = result.header;
       app.log("success", {
         key: "log.flyDone",
@@ -354,6 +449,12 @@ export async function flyNow(id: string, live = false) {
     app.updatePa(id, (p) => ({ flight: { ...p.flight, status: "error", error: reason } }));
     app.log("error", { key: "log.flyFailed", params: { file: o.fileName, reason } });
     if (!live) app.toast("error", { key: "toast.flyFailed.title", params: { file: o.fileName } }, reason);
+  } finally {
+    if (!live) {
+      const left = flying.get(id)! - 1;
+      if (left) flying.set(id, left);
+      else flying.delete(id);
+    }
   }
 }
 
@@ -384,23 +485,28 @@ function scheduleSection(id: string) {
   if (job.running) return;
   job.running = true;
   void (async () => {
-    try {
-      while (job.dirty) {
-        job.dirty = false;
-        const o = pa(id);
-        if (!o) break;
+    while (job.dirty) {
+      job.dirty = false;
+      const o = pa(id);
+      if (!o) {
+        missedLive.add(id);
+        break;
+      }
+      try {
         const packet = await fastAdjust(id, voltageList(o));
         // Live packets carry only the potentials; the electrode flags are the array's own.
         const now = pa(id);
-        if (!now) break;
+        if (!now) {
+          missedLive.add(id);
+          break;
+        }
         applyPacket(id, parsePotentialsPacket(packet, now.grid.electrodes), false);
+      } catch (err) {
+        useApp.getState().log("error", { key: "log.fastAdjustFailed", params: { detail: errorMessage(backendError(err)) } });
       }
-    } catch (err) {
-      useApp.getState().log("error", { key: "log.fastAdjustFailed", params: { detail: errorMessage(backendError(err)) } });
-    } finally {
-      job.running = false;
-      sectionJobs.delete(id);
     }
+    job.running = false;
+    sectionJobs.delete(id);
   })();
 }
 

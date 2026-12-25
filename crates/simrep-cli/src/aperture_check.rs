@@ -1,4 +1,4 @@
-use std::{fs::File, path::PathBuf};
+use std::path::PathBuf;
 
 use clap::Args;
 use serde_json::{Value, json};
@@ -184,33 +184,19 @@ pub fn run(options: Options) -> GpuResult<()> {
     let cuts = options
         .cuts
         .unwrap_or_else(|| options.pa.with_extension("cuts.json"));
-    let metadata: Value = serde_json::from_reader(File::open(&cuts)?)?;
-    let surface = SurfaceModel::from_reader(File::open(&cuts)?)?;
+    let sidecar = std::fs::read(&cuts)?;
+    simrep_gem::check_cuts_sidecar(
+        &mut serde_json::Deserializer::from_slice(&sidecar),
+        &cuts.display().to_string(),
+        &pa,
+        &options.pa.display().to_string(),
+    )?;
+    let metadata: Value = serde_json::from_slice(&sidecar)?;
+    let surface = SurfaceModel::from_reader(sidecar.as_slice())?;
     if surface.accuracy() != SurfaceAccuracy::SourceGeometry {
         return Err("cuts must contain source geometry for exact aperture measurements".into());
     }
-    let dims = [pa.array.nx, pa.array.ny, pa.array.nz];
-    let spacing = [pa.array.dx_mm, pa.array.dy_mm, pa.array.dz_mm];
     let origin: [f64; 3] = serde_json::from_value(metadata["origin_mm"].clone())?;
-    let side_dims: [usize; 3] = serde_json::from_value(metadata["dims"].clone())?;
-    let side_spacing: [f64; 3] = serde_json::from_value(metadata["spacing_mm"].clone())?;
-    let symmetry = if pa.array.symmetry == Symmetry::Cylindrical {
-        "cylindrical"
-    } else {
-        "planar"
-    };
-    let side_mirrors: [bool; 3] = match metadata.get("mirrors") {
-        Some(value) => serde_json::from_value(value.clone())?,
-        None => [false; 3],
-    };
-    let mirrors = [pa.array.mirrors.x, pa.array.mirrors.y, pa.array.mirrors.z];
-    if dims != side_dims
-        || spacing != side_spacing
-        || metadata["symmetry"] != symmetry
-        || mirrors != side_mirrors
-    {
-        return Err("cuts sidecar does not match PA dimensions, spacing or symmetry".into());
-    }
     let mut apertures = Vec::new();
     for line in options.line {
         let result = measure(

@@ -26,6 +26,7 @@ use simrep_solve::mg::{self, Geometry, Grid, Options, Residual};
 use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+use crate::overwrite;
 use crate::pa::{self, Origin, PaError, Reason};
 use crate::session::{AppState, FastAdjust, Session};
 
@@ -60,6 +61,9 @@ pub struct RefineRequest {
     /// (electrode number, V) written into the .pa0 of a .pa# (default: every electrode at 0 V).
     #[serde(default)]
     voltages: Vec<(usize, f64)>,
+    /// Existing output files the user agreed to replace.
+    #[serde(default)]
+    overwrite: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -419,6 +423,8 @@ pub fn refine_start(
             Reason::new("refineNoFolder").with("dir", dir.display().to_string()),
         ));
     }
+    overwrite::check(&outputs(&session, &dir), &request.overwrite)
+        .map_err(|r| PaError::coded("refine", r))?;
     let state = state.inner().clone();
     let job = state.next_job.fetch_add(1, Ordering::Relaxed) + 1;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -433,6 +439,7 @@ pub fn refine_start(
                 &dir,
                 request.device,
                 &request.voltages,
+                &request.overwrite,
                 &cancel,
                 &channel,
             ) {
@@ -633,6 +640,7 @@ fn run(
     dir: &Path,
     choice: DeviceChoice,
     voltages: &[(usize, f64)],
+    overwrite: &[String],
     cancel: &AtomicBool,
     channel: &Channel<InvokeResponseBody>,
 ) -> Result<(), Fail> {
@@ -736,7 +744,12 @@ fn run(
         solutions.push((slot, solved));
     }
 
+    // A cancel that came with the last cycles still leaves the disk untouched.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Fail::Cancelled);
+    }
     // Everything converged: write the files.
+    let _claim = overwrite::claim(&outputs(session, dir), overwrite).map_err(Fail::Reason)?;
     let mut written = Vec::new();
     let (path, file, fast) = if is_pa_hash(&session.path) {
         let mut base = source.clone();
@@ -816,7 +829,7 @@ fn run(
         },
     )
     .map_err(|e| format!("{e:?}"))?;
-    state.insert(id.to_owned(), Arc::new(Session::new(path, file, fast)));
+    state.replace(id, Arc::new(Session::new(path, file, fast)));
     let _ = channel.send(InvokeResponseBody::Raw(packet));
     send(
         channel,
@@ -907,5 +920,143 @@ mod tests {
         assert!((progress.last().unwrap().1 / last.relative - 1.0).abs() < 1e-15);
         assert!(last.relative <= TOLERANCE);
         assert!(progress[0].1 > progress.last().unwrap().1);
+    }
+
+    /// A refine of a small .pa in its own folder; `on_solved` runs when its last solution converged.
+    fn refine_small(
+        name: &str,
+        overwrite: &[String],
+        on_solved: impl Fn(&AppState, &AtomicBool) + Send + Sync + 'static,
+    ) -> (Result<(), Fail>, bool, AppState) {
+        let dir = std::env::temp_dir().join(format!("simrep-refine-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = PotentialArray::new(9, 5, 1);
+        for j in 0..a.ny {
+            for (i, v) in [(0, 0.0), (a.nx - 1, 100.0)] {
+                let k = a.index(i, j, 0).unwrap();
+                a.electrodes[k] = true;
+                a.potentials[k] = v;
+            }
+        }
+        let path = dir.join("cell.pa");
+        write_pa(&path, &PaFile::new(a.clone())).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let state = AppState::default();
+        let session = Session::new(path.clone(), PaFile::new(a), None);
+        state.insert("a".into(), Arc::new(session));
+        let session = state.get("a").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (state.clone(), cancel.clone());
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(json) = body
+                && json.contains("stageDone")
+            {
+                on_solved(&seen, &flag);
+            }
+            Ok(())
+        });
+        let result = run(
+            &state,
+            "a",
+            &session,
+            &dir,
+            DeviceChoice::Cpu,
+            &[],
+            overwrite,
+            &cancel,
+            &channel,
+        );
+        let changed = std::fs::read(&path).unwrap() != before;
+        std::fs::remove_dir_all(&dir).unwrap();
+        (result, changed, state)
+    }
+
+    /// "cancel leaves the disk untouched", also when it arrives with the last solution.
+    #[test]
+    fn cancel_during_the_last_cycles_writes_nothing() {
+        let (result, changed, _) = refine_small("cancel", &["cell.pa".into()], |_, cancel| {
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(matches!(result, Err(Fail::Cancelled)));
+        assert!(!changed);
+    }
+
+    /// The refine writes the .pa itself, which the user was not asked about.
+    #[test]
+    fn a_refine_replaces_no_file_unasked() {
+        let (result, changed, _) = refine_small("ask", &[], |_, _| {});
+        assert!(matches!(result, Err(Fail::Reason(r)) if r.code == "filesExist"));
+        assert!(!changed);
+    }
+
+    /// The array was removed (its session closed) while it was being refined.
+    #[test]
+    fn a_closed_session_is_not_opened_again() {
+        let (result, changed, state) =
+            refine_small("closed", &["cell.pa".into()], |state, _| state.remove("a"));
+        assert!(result.is_ok() && changed);
+        assert!(state.get("a").is_none());
+    }
+
+    /// The wizard's sidecar still flies after its refine; one left from an edited geometry does not.
+    #[test]
+    fn exact_surfaces_of_another_geometry_are_refused() {
+        let dir = std::env::temp_dir().join(format!("simrep-stale-cuts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::default();
+        let build = |edge: usize| {
+            let gem = dir.join("lens.gem");
+            let text = format!(
+                "pa_define(9,9,1,planar,none)\ne(1) {{ fill {{ within {{ box(0,0,{edge},8) }} }} }}\ne(2) {{ fill {{ within {{ box(6,0,8,8) }} }} }}\n"
+            );
+            std::fs::write(&gem, text).unwrap();
+            let request = serde_json::json!({
+                "path": gem, "units": null, "repair": true, "method": "cutcell",
+                "parts": [{"index": 0, "number": 1, "voltage": 0.0}, {"index": 1, "number": 2, "voltage": 0.0}],
+                "dims": [9, 9, 1], "spacing": [1.0, 1.0, 1.0], "origin": [0.0, 0.0, 0.0],
+                "outputDir": dir, "stem": "lens", "sidecar": true,
+                "overwrite": ["lens.pa#", "lens.cuts.json", "lens.pa0", "lens.pa1", "lens.pa2", "lens.pa_"],
+            });
+            let built = crate::geometry::build(&state, serde_json::from_value(request).unwrap());
+            if let Err(e) = built {
+                panic!("{}", serde_json::to_string(&e).unwrap());
+            }
+        };
+        let open = |name: &str| {
+            let path = dir.join(name);
+            let file = simrep_io::read_pa(&path).unwrap();
+            Session::new(path, file, None)
+        };
+        let exact = |session: &Session| {
+            session
+                .exact(&[], None, &crate::fly::Placement::IDENTITY, 1e-9)
+                .map(|e| e.unwrap().file)
+        };
+        build(2);
+        let refined = run(
+            &state,
+            "a",
+            &open("lens.pa#"),
+            &dir,
+            DeviceChoice::Cpu,
+            &[],
+            &[],
+            &AtomicBool::new(false),
+            &Channel::new(|_| Ok(())),
+        );
+        assert!(refined.is_ok());
+        assert_eq!(exact(&open("lens.pa0")).ok().unwrap(), "lens.cuts.json");
+        // The geometry is edited and rebuilt, but not refined again.
+        build(3);
+        let refused = exact(&open("lens.pa0")).err().unwrap();
+        let json = serde_json::to_value(&refused).unwrap();
+        assert_eq!(json["reason"]["code"], "cutsInvalid");
+        assert!(
+            json["reason"]["params"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("does not match lens.pa0")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

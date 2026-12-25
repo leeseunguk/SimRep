@@ -220,6 +220,16 @@ impl SignedDistance for Sdf {
         }
     }
 
+    fn lipschitz_bound(&self) -> f64 {
+        match self {
+            Self::Union(a, b) | Self::Intersection(a, b) | Self::Difference(a, b) => {
+                a.lipschitz_bound().max(b.lipschitz_bound())
+            }
+            Self::Sampled(grid) => grid.lipschitz_bound(),
+            _ => 1.0,
+        }
+    }
+
     fn segment_single_interval(&self, _from: Point, _to: Point, _level: f64) -> bool {
         fn convex(shape: &Sdf) -> bool {
             match shape {
@@ -357,5 +367,30 @@ mod tests {
         .unwrap();
         assert!((grid.distance([0.25, 0.7, 0.0]) + 0.75).abs() < 1e-15);
         assert!(SampledSdf::new([0, 1, 1], [0.0; 3], [1.0; 3], vec![]).is_err());
+    }
+
+    #[test]
+    fn csg_keeps_the_lipschitz_bound_of_sampled_children() {
+        // Slope three along x. A tracer stepping by distance/bound must not
+        // cross the surface at x=1, whichever way the samples are wrapped.
+        let sampled = || {
+            Sdf::Sampled(
+                SampledSdf::new([3, 1, 1], [0.0; 3], [1.0; 3], vec![3.0, 0.0, -3.0]).unwrap(),
+            )
+        };
+        let far = || Sdf::Sphere {
+            center: [-50.0, 0.0, 0.0],
+            radius: 1.0,
+        };
+        for shape in [
+            sampled(),
+            sampled().union(far()),
+            far().union(sampled()),
+            sampled().difference(far()),
+        ] {
+            assert_eq!(shape.distance([0.0; 3]), 3.0);
+            assert!(shape.distance([0.0; 3]) / shape.lipschitz_bound() <= 1.0);
+        }
+        assert_eq!(far().union(far()).lipschitz_bound(), 1.0);
     }
 }

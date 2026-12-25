@@ -141,6 +141,8 @@ impl Permittivity {
 
     /// Relative permittivity at potential nodes (x-fastest). Interfaces lie
     /// halfway between unlike nodes; use cells for grid-aligned SIMION inputs.
+    /// Values at fixed nodes are used as given: repeat the adjacent dielectric
+    /// there when it touches the metal.
     pub fn from_nodes(grid: Grid, fixed: &[bool], relative: &[f64]) -> Result<Self, SolveError> {
         positive(relative)?;
         if relative.len() != fixed.len() {
@@ -197,6 +199,9 @@ impl Permittivity {
     }
 
     /// Sample piecewise-constant SDF materials at nodes and use harmonic links.
+    /// A link to a fixed node uses the free node's material: metal has no
+    /// permittivity, and a dielectric ending at its face leaves no gap there.
+    /// A real gap is represented once it contains a free node.
     /// Coordinates are Cartesian, or (r,z,0) in cylindrical geometry.
     pub fn from_regions(
         grid: Grid,
@@ -236,7 +241,12 @@ impl Permittivity {
                 Ok(value)
             })
             .collect();
-        Self::from_nodes(grid, fixed, &relative?)
+        let relative = relative?;
+        Self::prepare(grid, fixed, |i, j, _| match (fixed[i], fixed[j]) {
+            (true, false) => relative[j],
+            (false, true) => relative[i],
+            _ => harmonic(relative[i], relative[j]),
+        })
     }
 
     fn prepare(

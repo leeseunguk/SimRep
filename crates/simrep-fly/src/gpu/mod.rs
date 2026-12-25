@@ -334,6 +334,9 @@ impl Gpu {
                 "GPU flights are not supported on the DX12 backend (FXC cannot compile the flight shader); use --backend vulkan (default) or --device cpu"
             }.into());
         }
+        if field.has_adaptive() {
+            return Err("adaptive fields are not supported on the GPU; use the CPU flyer".into());
+        }
         let start = Instant::now();
         let surface_bases = field
             .surface

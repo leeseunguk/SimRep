@@ -93,7 +93,7 @@ The report preserves `requested.surface_backend="auto"`, reports resolved
 | `fly --device auto --backend vulkan` | `device="auto", backend="vulkan"` | Supported; same CPU/GPU/auto classes and adapter filters |
 | `fly --cuts --no-cuts` | `cuts=None, no_cuts=False` | Supported; sibling pickup, paths or dictionaries, exact surfaces retained by Field |
 | `fly --voltage N=V` | `voltages={number: volts}` | Supported; unspecified voltages retained |
-| `fly --voltage-expr N=EXPR --param NAME=VALUE` | `voltage_expr={number: expr}, parameters={name: value}` | Supported; same Rust expression parser |
+| `fly --voltage-expr N=EXPR --param NAME=VALUE` | `voltage_expr={number: expr}, parameters={name: value}` | Supported; same Rust expression parser. Set `max_step_us` for narrow smooth pulses such as a Gaussian in `t`: automatic steps can skip them |
 | `fly --run-file` | `run_file=path_or_dict` | Supported; explicit values override run settings |
 | `fly --origin --axes --scale 1` | `origin_mm=(0,0,0), axes=((1,0,0),(0,1,0),(0,0,1)), scale=1` | Supported; axes column by column |
 | `fly --bounds --plane` | `bounds=[[xmin,ymin,zmin],[xmax,ymax,zmax]], plane=[nx,ny,nz,d]` | Supported; omitted by default |

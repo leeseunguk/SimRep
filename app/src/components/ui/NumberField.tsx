@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEve
 import fieldStyles from "./Field.module.css";
 import styles from "./inputs.module.css";
 import { cancelEscape } from "../../state/escape";
+import { parseNumber } from "./parseNumber";
 
 interface Props {
   label: string;
@@ -25,6 +26,8 @@ export function NumberField({ label, value, onChange, unit, step = 1, min, max, 
   const id = useId();
   const [text, setText] = useState(() => value.toFixed(precision));
   const editing = useRef(false);
+  /** The text was typed (not the rounded value shown on focus). */
+  const typed = useRef(false);
   const scrub = useRef<{ x: number; start: number } | null>(null);
 
   useEffect(() => {
@@ -32,9 +35,10 @@ export function NumberField({ label, value, onChange, unit, step = 1, min, max, 
   }, [value, precision]);
 
   const commit = (raw: string) => {
-    const v = Number(raw.replace(",", "."));
-    if (Number.isFinite(v)) onChange(clamp(v, min, max));
-    else setText(value.toFixed(precision));
+    const v = typed.current ? parseNumber(raw) : null;
+    typed.current = false;
+    if (v !== null) onChange(clamp(v, min, max));
+    setText(value.toFixed(precision)); // a new value replaces it (effect above)
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -49,7 +53,10 @@ export function NumberField({ label, value, onChange, unit, step = 1, min, max, 
     } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
       const delta = (e.key === "ArrowUp" ? step : -step) * (e.shiftKey ? 10 : 1);
-      onChange(clamp(value + delta, min, max));
+      const next = clamp(((typed.current ? parseNumber(text) : null) ?? value) + delta, min, max);
+      typed.current = false;
+      setText(next.toFixed(precision));
+      onChange(next);
     }
   };
 
@@ -89,9 +96,13 @@ export function NumberField({ label, value, onChange, unit, step = 1, min, max, 
           value={text}
           onFocus={(e) => {
             editing.current = true;
+            typed.current = false;
             e.currentTarget.select();
           }}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            typed.current = true;
+            setText(e.target.value);
+          }}
           onBlur={(e) => {
             if (editing.current) commit(e.target.value);
             editing.current = false;

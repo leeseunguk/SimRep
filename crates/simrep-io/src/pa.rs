@@ -99,6 +99,12 @@ impl PaFile {
         }
     }
 
+    /// Raise `max_voltage` to SIMION's own header value for these potentials:
+    /// 10 kV above the largest magnitude, and at least the default 100 kV.
+    pub fn fit_max_voltage(&mut self, peak: f64) {
+        self.max_voltage = self.max_voltage.max(peak.abs() + 10_000.0);
+    }
+
     /// Header mode that will be written, including automatic spacing upgrade.
     pub fn effective_mode(&self) -> PaMode {
         if !unit_spacing(&self.array) {
@@ -324,11 +330,54 @@ pub fn read_pa(path: impl AsRef<Path>) -> io::Result<PaFile> {
 }
 
 /// Write a PA, PA#, or PA0 file, preserving the supplied format metadata.
+///
+/// An existing regular file is replaced only after the new one is complete:
+/// `refine FILE.pa` writes over the only copy of its input.
 pub fn write_pa(path: impl AsRef<Path>, file: &PaFile) -> io::Result<()> {
     file.validate()?;
-    let mut writer = BufWriter::new(File::create(path)?);
-    file.write(&mut writer)?;
-    writer.flush()
+    replace_file(path, |writer| file.write(writer))
+}
+
+/// Write a file through `contents`; if it already exists as a regular file, it
+/// is replaced only after the new contents are complete.
+pub fn replace_file<E: From<io::Error>>(
+    path: impl AsRef<Path>,
+    contents: impl FnOnce(&mut BufWriter<File>) -> Result<(), E>,
+) -> Result<(), E> {
+    let path = path.as_ref();
+    let stream = |output: File| -> Result<(), E> {
+        let mut writer = BufWriter::new(output);
+        contents(&mut writer)?;
+        writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        Ok(())
+    };
+    let existing = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        // New files, and devices or pipes that cannot be renamed over.
+        _ => return stream(File::create(path)?),
+    };
+    // Same access check as truncating it, without losing the contents.
+    drop(std::fs::OpenOptions::new().write(true).open(path)?);
+    let target = path.canonicalize()?;
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = target.with_file_name(name);
+    let output = match File::create_new(&temporary) {
+        Ok(output) => output,
+        // A writable file in a read-only directory can only be rewritten.
+        Err(_) => return stream(File::create(path)?),
+    };
+    let result = stream(output).and_then(|()| {
+        std::fs::set_permissions(&temporary, existing.permissions())?;
+        std::fs::rename(&temporary, &target)?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn unit_spacing(a: &PotentialArray) -> bool {

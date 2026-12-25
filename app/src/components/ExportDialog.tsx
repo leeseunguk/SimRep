@@ -10,7 +10,8 @@ import { importPaths } from "../scene/importFiles";
 import { PA_EXPORT_FORMATS } from "../scene/options";
 import { paKind } from "../scene/pa";
 import { isIdentity, isRotated } from "../scene/placement";
-import { flyRequest } from "../scene/simulation";
+import { writeAsking } from "../scene/overwrite";
+import { shownRequest } from "../scene/simulation";
 import { dirname } from "../state/project";
 import { useApp, type PaObject } from "../state/store";
 import { useExport, type ExportKind } from "../state/exportDialog";
@@ -139,7 +140,7 @@ export function ExportDialog() {
     try {
       let files: string[];
       if (kind === "trajectories") {
-        const n = await exportTrajectories(flyRequest(o), path);
+        const n = await exportTrajectories(shownRequest(o), path);
         files = [path.split(/[\\/]/).pop()!];
         app.log("info", { key: "log.exportTrajectories", params: { n } });
       } else {
@@ -154,7 +155,10 @@ export function ExportDialog() {
               : kind === "isosurface"
                 ? { kind: "isosurface", potential: iso, surface }
                 : { kind: "pa", format: pa };
-        files = await exportArray({ id: o.id, path, voltages: voltageList(o), placement, what });
+        // The save dialog asked about `path`; a .pa0 also writes its basis files next to it.
+        const written = await writeAsking((overwrite) => exportArray({ id: o.id, path, voltages: voltageList(o), placement, what, overwrite }));
+        if (!written) return;
+        files = written.value;
       }
       const outDir = dirname(path);
       setDone({ files, dir: outDir, path, pa: kind === "pa" });

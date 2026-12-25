@@ -667,7 +667,7 @@ fn event(
 // An accepted step can cross an axis detector twice. For a guarded axis,
 // use turning points of an endpoint Hermite interpolant to propose shorter
 // trials. A candidate is accepted only if re-integration brackets a hit.
-fn detector_turns(x0: f64, x1: f64, v0: f64, v1: f64, h: f64) -> [f64; 2] {
+pub(crate) fn detector_turns(x0: f64, x1: f64, v0: f64, v1: f64, h: f64) -> [f64; 2] {
     let delta = x1 - x0;
     let m0 = h * v0;
     let m1 = h * v1;
@@ -760,6 +760,8 @@ fn fly_physics(
             .filter(|plane| p[plane.axis] == plane.coordinate_mm)
             .map(|_| SplatReason::StopPlane)
     });
+    // Last field edge passed without a resolvable advance of the flight clock.
+    let mut edge_clock = f64::NEG_INFINITY;
     while reason.is_none() && time.sum < options.duration_us {
         if accepted + rejected >= options.max_steps {
             reason = Some(SplatReason::StepLimit);
@@ -773,9 +775,19 @@ fn fly_physics(
             reason = Some(SplatReason::StepUnderflow);
             break;
         }
-        let absolute_time = particle.initial.time_us + time.sum;
+        let mut absolute_time = (particle.initial.time_us + time.sum).max(edge_clock);
         if cache.next_event.is_some_and(|edge| edge <= absolute_time) {
             cache.next_event = field.next_time_event(absolute_time);
+        }
+        // An edge near absolute zero can be closer than the flight clock can
+        // resolve (birth far from zero). Start this step on its right side.
+        while let Some(edge) = cache.next_event
+            && edge > absolute_time
+            && time.sum + (edge - absolute_time) == time.sum
+        {
+            absolute_time = edge;
+            edge_clock = edge;
+            cache.next_event = field.next_time_event(edge);
         }
         if cache
             .first

@@ -29,6 +29,19 @@ impl Gpu {
                     .into(),
             );
         }
+        // The shader stops at each unbounded instance's own edge; the CPU
+        // treats several unbounded magnetic arrays as one volume.
+        if magnetic.arrays.len() > 1
+            && magnetic
+                .arrays
+                .iter()
+                .any(|pa| pa.gpu_parts().instance.bounds_mm.is_none())
+        {
+            return Err(
+                "several magnetic arrays on the GPU need explicit workbench bounds; set bounds or use the CPU flyer"
+                    .into(),
+            );
+        }
         if let Some(model) = collision {
             model.validate()?;
         }

@@ -577,3 +577,79 @@ def test_aperture_check_cli_python_parity(cli, tmp_path, cylindrical):
     assert aperture["staircase_mm"] == 2.5
     assert aperture["exact_mm"] == pytest.approx(2.3, abs=1e-6)
     assert aperture["diff_cells"] == pytest.approx(0.4, abs=2e-6)
+
+
+def test_magnetic_pa_material_sidecar_matches_cli(cli, tmp_path):
+    """`refine --magnetic-material` siblings mark iron cells next to the PA."""
+    x = np.arange(9, dtype=float)
+    values = np.broadcast_to(-(x + 99 * np.maximum(x - 4, 0)), (9, 9, 9)).copy()
+    path = tmp_path / "b.pa"
+    simrep.PA(values, np.zeros_like(values, bool),
+              dict(field_type="magnetic", ng=1)).write(path)
+    solid = [i % 8 >= 4 for i in range(512)]
+    sidecar = dict(version=1, formulation="scalar", potential="b.pa", ng=1,
+                   solid_cells=solid, components=None)
+    (tmp_path / "b.mag.json").write_text(json.dumps(sidecar))
+    ions = tmp_path / "ions.ion"
+    ions.write_text("0,39,1,1,4,4,0,0,2,1\n0,39,1,1,3.4,4,90,0,1,1\n")
+    options = ("--device=cpu", "--duration-us=1.5", "--tolerance=1e-10")
+    compare_flight(cli, tmp_path, None, ions,
+                   dict(device="cpu", magnetic_pa=[path], duration_us=1.5, tolerance=1e-10),
+                   *options, "--magnetic-pa", path)
+    run = dict(physics=dict(magnetic_pas=[dict(path=str(path))]))
+    run_path = tmp_path / "run.json"
+    run_path.write_text(json.dumps(run))
+    compare_flight(cli, tmp_path, None, ions,
+                   dict(device="cpu", run_file=run, duration_us=1.5, tolerance=1e-10),
+                   *options, "--run-file", run_path)
+    # A vector-potential PA is not a scalar magnetic potential.
+    sidecar["formulation"] = "axisymmetric_psi"
+    (tmp_path / "b.mag.json").write_text(json.dumps(sidecar))
+    failed = cli("fly", "--particles", ions, *options, "--magnetic-pa", path, check=False)
+    assert failed.returncode == 1
+    with pytest.raises(ValueError, match="vector-potential"):
+        simrep.fly(None, ions, device="cpu", magnetic_pa=[path], duration_us=0.5,
+                   allow_time_limit=True)
+
+
+def test_field_write_fits_basis_and_high_voltage_header(tmp_path):
+    values = np.zeros((1, 5, 9))
+    fixed = np.zeros_like(values, bool)
+    fixed[:, :, 0] = fixed[:, :, -1] = True
+    values[:, :, 0], values[:, :, -1] = 1, 2
+    # The PA# header only has to exceed its electrode numbers.
+    source = simrep.PA(values, fixed, dict(max_voltage=2000.0))
+    field = simrep.refine(source, adjustable=True, device="cpu")
+    field = field.fast_adjust({1: -200000, 2: 200000})
+    field.write(tmp_path / "hv.pa0")
+    loaded = simrep.load_field(tmp_path / "hv.pa0")
+    np.testing.assert_allclose(loaded.pa.potentials, field.pa.potentials, atol=1e-9)
+    assert loaded.pa.metadata["max_voltage"] == 210000
+
+
+def test_sidecar_of_another_geometry_is_rejected(cli, tmp_path):
+    gem, pa, sidecar = (tmp_path / f"lens.{e}" for e in ("gem", "pa0", "cuts.json"))
+    source = ("pa_define(21,21,1,planar,none)\ne(1){{fill{{within{{box(0,0,2,20)}}}}}}\n"
+              "e(2){{fill{{within{{box({},0,20,20)}}}}}}\n")
+    gem.write_text(source.format(12))
+    simrep.refine_geometry(gem, electrodes={1: (1, 0), 2: (2, 0)}, out=tmp_path / "lens")
+    ions = tmp_path / "ions.ion"
+    ions.write_text("0,100,1,5,10,0,0,0,100\n")
+    options = dict(device="cpu")
+    good = simrep.load_field(pa)
+    assert simrep.fly(good, ions, **options).arrays["x_mm"][0] == pytest.approx(12)
+    gem.write_text(source.format(17))
+    cli("gem2pa", gem, tmp_path / "lens.pa#")
+    cli("refine", tmp_path / "lens.pa#", "--device", "cpu")
+    message = r"lens\.cuts\.json does not match .*lens\.pa0.*no_cuts=True"
+    with pytest.raises(ValueError, match=message):
+        simrep.load_field(pa)
+    with pytest.raises(ValueError, match=message):
+        simrep.fly(pa, ions, **options)
+    with pytest.raises(ValueError, match=message):
+        simrep.fly(pa, ions, cuts=sidecar, **options)
+    with pytest.raises(ValueError, match="in-memory cuts does not match"):
+        simrep.fly(pa, ions, cuts=json.loads(sidecar.read_text()), **options)
+    assert simrep.fly(pa, ions, no_cuts=True, **options).arrays["x_mm"][0] == pytest.approx(17, abs=0.6)
+    # The retained field keeps its own matching sidecar.
+    assert simrep.fly(good, ions, **options).arrays["x_mm"][0] == pytest.approx(12)

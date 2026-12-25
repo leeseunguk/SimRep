@@ -217,7 +217,7 @@ fn gpu_rk45_geometry_precision_and_resident_voltages() {
         ..Default::default()
     };
     let mut resident = gpu.prepare(&field, &[]).unwrap();
-    let report = resident.fly(&[ion], &options).unwrap();
+    let report = resident.fly(std::slice::from_ref(&ion), &options).unwrap();
     assert_eq!(report.results[0].splat_reason, SplatReason::TimeLimit);
     assert!(
         (report.results[0].tof_us - options.duration_us).abs() < 2e-10,
@@ -253,5 +253,65 @@ fn gpu_rk45_geometry_precision_and_resident_voltages() {
         assert_eq!(actual.tof_us, 0.0);
         assert_eq!(actual.final_state.time_us, expected.initial.time_us);
         assert!((actual.final_state.position_mm[0] - expected.initial.position_mm[0]).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn gpu_turning_step_detects_the_first_plane_crossing() {
+    use simrep_fly::{ELECTRIC_ACCELERATION, Integrator, StopPlane};
+    let Some(gpu) = pollster::block_on(Gpu::new(Backends::VULKAN)).unwrap() else {
+        eprintln!("SKIP GPU turning: no Vulkan adapter");
+        return;
+    };
+    // x(t) = 2.75 - 2t + t²: crosses x=2 at t=0.5 and again at t=1.5.
+    let mut array = PotentialArray::new(7, 5, 1);
+    for y in 0..array.ny {
+        for x in 0..array.nx {
+            array.potentials[y * array.nx + x] = -2.0 / ELECTRIC_ACCELERATION * x as f64;
+        }
+    }
+    let place = |plane| {
+        InstanceField::new(
+            GridField::new(array.clone()).unwrap(),
+            [0.0; 3],
+            AXES,
+            1.0,
+            None,
+            plane,
+        )
+        .unwrap()
+    };
+    let ion = Particle::new(1.0, 1.0, [2.75, 2.0, 0.0], [-2.0, 0.0, 0.0], 0.0).unwrap();
+    let stop = Some(StopPlane {
+        axis: 0,
+        coordinate_mm: 2.0,
+    });
+    for integrator in [Integrator::Rk45, Integrator::Boris] {
+        for (plane, stop_plane) in [(None, stop), (Some(([1.0, 0.0, 0.0], 2.0)), None)] {
+            let options = FlightOptions {
+                integrator,
+                initial_step_us: 2.0,
+                max_step_us: 2.0,
+                duration_us: 2.0,
+                stop_plane,
+                ..Default::default()
+            };
+            let field = place(plane);
+            let workbench =
+                WorkbenchField::new(vec![field.clone()], [[-1.0; 3], [7.0, 5.0, 1.0]]).unwrap();
+            for mut resident in [
+                gpu.prepare(&field, &[]).unwrap(),
+                gpu.prepare_workbench(&workbench).unwrap(),
+            ] {
+                let r = resident
+                    .fly(std::slice::from_ref(&ion), &options)
+                    .unwrap()
+                    .results
+                    .remove(0);
+                assert_eq!(r.splat_reason, SplatReason::StopPlane, "{r:?}");
+                assert!((r.tof_us - 0.5).abs() < 1e-6, "{r:?}");
+                assert!((r.final_state.position_mm[0] - 2.0).abs() < 1e-6, "{r:?}");
+            }
+        }
     }
 }

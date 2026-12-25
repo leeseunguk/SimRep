@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +11,7 @@ use serde::Serialize;
 use simrep_core::{FieldType, PotentialArray, Symmetry};
 use simrep_fly::surface::{SourceGeometry, SourceSurface};
 use simrep_geom::{Electrode, SignedDistance};
-use simrep_io::{Pa0Metadata, PaFile, write_pa};
+use simrep_io::{Pa0Metadata, PaFile, replace_file, write_pa};
 use simrep_mesh::{ImportOptions, Solid, Unit, read_mesh, repair};
 use simrep_solve::adaptive::{AdaptiveGrid, Region, interpolate};
 use simrep_solve::cutcell::{CutCells, surface_fraction};
@@ -906,6 +905,7 @@ fn run_once(args: GeometryOptions) -> GpuResult<()> {
     let phase = Instant::now();
     pa.array.electrodes = owners.iter().map(Option::is_some).collect();
     pa.array.potentials = owners.iter().map(|n| n.unwrap_or(0) as f64).collect();
+    pa.fit_max_voltage(voltages.values().fold(0_f64, |m, v| m.max(v.abs())));
     // Same physical mask as the cut-cell output, for an actual `simrep refine`
     // staircase comparison; no solver-only snapping is exported as metal.
     let geometry_path = args.out.with_extension("pa#");
@@ -999,9 +999,7 @@ fn run_once(args: GeometryOptions) -> GpuResult<()> {
         snap_distance_mm: cuts.snap_distance,
     };
     let sidecar_path = args.out.with_extension("cuts.json");
-    let mut writer = BufWriter::new(File::create(&sidecar_path)?);
-    sidecar.write(&mut writer)?;
-    writer.flush()?;
+    replace_file(&sidecar_path, |writer| sidecar.write(writer))?;
     output_paths.push(sidecar_path);
     let sidecar_time = phase.elapsed();
     println!(
@@ -1233,6 +1231,7 @@ fn adaptive_export(
         }
         let mut file = PaFile::new(array);
         file.ng = pa.ng;
+        file.max_voltage = pa.max_voltage;
         patch_files.push((file, indices));
         manifest.patches.push(AdaptivePatchManifest {
             level: patch.factor.ilog2(),
@@ -1361,9 +1360,9 @@ fn adaptive_export(
         paths.push(path);
     }
     let path = args.out.with_extension("adaptive.json");
-    let mut writer = BufWriter::new(File::create(&path)?);
-    serde_json::to_writer_pretty(&mut writer, &manifest)?;
-    writer.flush()?;
+    replace_file(&path, |writer| -> GpuResult<()> {
+        Ok(serde_json::to_writer_pretty(writer, &manifest)?)
+    })?;
     paths.push(path);
     println!(
         "adaptive: unknowns={unknowns}, matrix_bytes={matrix_bytes}, compute_ms={:.6}",

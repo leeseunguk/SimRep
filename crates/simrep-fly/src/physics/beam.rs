@@ -8,7 +8,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use super::{
-    ensemble::{EnsembleReport, boris_velocity, crossing, external_error, push},
+    ensemble::{EnsembleReport, boris_velocity, crossing, external_error, push, turning_crossing},
     space_charge::{COULOMB_V_MM_PER_C, ChargeMode},
 };
 use crate::{
@@ -247,6 +247,11 @@ fn to_plane(
             .chain(&old.position_mm)
             .map(|v| v.abs())
             .fold(1.0, f64::max);
+    // Already ahead, but within the position tolerance: flying forward cannot
+    // approach the plane. Let the plane catch up without advancing the clock.
+    if distance < -plane_roundoff {
+        return Ok(Some(old));
+    }
     for _ in 0..24 {
         let next = push(field, particle, old, h, electric, options.relativistic);
         let miss = dot(
@@ -317,6 +322,11 @@ pub fn fly_beam(
     let mut step = o.initial_step_us.min(o.max_step_us);
     let mut event_step = None::<f64>;
     let mut cached_force = None;
+    let mut detectors = Vec::new();
+    field.detector_normals(&mut detectors);
+    if let Some(plane) = o.stop_plane {
+        detectors.push(std::array::from_fn(|a| f64::from(a == plane.axis)));
+    }
     let mut global_steps = 0;
     let mut rejected_steps = 0;
     let _ = rayon::current_num_threads();
@@ -661,6 +671,28 @@ pub fn fly_beam(
                 .iter()
                 .map(|v| v.abs())
                 .fold(1.0, f64::max);
+        // A turning ion can cross a detector twice between same-side endpoints.
+        // Retry up to its turning point, as in the time-synchronous ensemble.
+        let turn = live
+            .iter()
+            .zip(&next)
+            .flat_map(|(&i, s)| {
+                let old = &states[i];
+                detectors.iter().filter_map(move |&n| {
+                    turning_crossing(field, old, s, s.time_us - old.time_us, n, o)
+                })
+            })
+            .fold(1.0, f64::min);
+        if turn < fraction
+            && (1.0 - turn) * h * leader_speed > plane_roundoff
+            && states[0].time_us + h * turn > states[0].time_us
+        {
+            cached_force = Some((initial_e, encounter_time));
+            event_step.get_or_insert(h);
+            step = h * turn;
+            rejected_steps += 1;
+            continue;
+        }
         if fraction > 0.0
             && fraction < 1.0 - 1e-9
             && (1.0 - fraction) * h * leader_speed > plane_roundoff

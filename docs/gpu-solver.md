@@ -36,8 +36,11 @@ Weighted Jacobi uses two distinct buffers with dispatch boundaries between
 sweeps. The fine damping is 2/3. Coarse rows use a symmetric absolute-row-sum
 preconditioner with damping 4/3, bounding its scaled spectral radius below
 two. A V-cycle has three pre- and three post-sweeps by default, and 80
-coarsest sweeps. Every active axis is coarsened until its length is at most
-four; dimensions need not be cubic, odd, or powers of two.
+coarsest sweeps. Levels are the CPU's (`mg::hierarchy`), including
+its rules for stiff and two-node axes. A semi-coarsened level that would exceed
+the storage binding limit halves every axis instead, so such large grids still
+run but converge more slowly. The fine product sums `a*(x_i - x_j)`; forming
+`diagonal*x_i` first loses a weak axis to f32 rounding.
 
 The outer iterate is f64 and gauge shifted by the first fixed voltage.
 Each outer iteration computes a difference-form f64 physical residual,

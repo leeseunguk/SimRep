@@ -188,6 +188,13 @@ test('analyzer aligns shuffled ion IDs and validates bootstrap configuration', a
 })
 
 
+test('a completed grid search is reported as such, not as a solver failure', () => {
+  const { issues } = verifyResult({ verdict: 'grid_complete', converged: false })
+  assert.equal(issues.length, 1)
+  assert.match(issues[0], /best grid point/)
+  assert.doesNotMatch(issues[0], /solver/)
+})
+
 test('budget exhausted optimization claims receive a verification note', async () => {
   const events = []
   const harness = await createHarness({ workspace: process.cwd(), emit: event => events.push(event) })

@@ -212,7 +212,7 @@ impl PicMesh {
         }
     }
 
-    fn stencil(&self, p: Vector) -> Result<Vec<(usize, f64)>, FlyError> {
+    fn stencil(&self, p: Vector, deposit: bool) -> Result<Vec<(usize, f64)>, FlyError> {
         let q = self.mesh_position(p);
         let mut nodes = [(0usize, 1.0)].to_vec();
         let mut stride = 1;
@@ -224,7 +224,22 @@ impl PicMesh {
                     return Err(FlyError("live particle lies outside the PIC mesh"));
                 }
                 let lo = (u.floor() as usize).min(n - 2);
-                let f = u - lo as f64;
+                let mut f = u - lo as f64;
+                if deposit
+                    && a == 0
+                    && let Geometry::Cylindrical { radial_origin } = self.grid.geometry
+                {
+                    // Ruyten (1993) weights conserve charge and also deposit a
+                    // uniform density exactly in the annular dual volumes.
+                    // Weights linear in r overfill the axis volume by 4/3.
+                    let h = self.grid.spacing[0];
+                    let r = radial_origin + coordinate;
+                    let inner = radial_origin + lo as f64 * h;
+                    let outer = inner + h;
+                    f = 1.0
+                        - (outer - r) * (2.0 * outer + 3.0 * inner - r)
+                            / (2.0 * (outer * outer - inner * inner));
+                }
                 nodes = nodes
                     .into_iter()
                     .flat_map(|(i, w)| {
@@ -283,7 +298,7 @@ impl PicMesh {
         }
         let mut rho = vec![0.0; self.potential.len()];
         for (&p, &q) in positions.iter().zip(charges) {
-            for (i, w) in self.stencil(p)? {
+            for (i, w) in self.stencil(p, true)? {
                 if !self.fixed[i] {
                     rho[i] += q * w;
                 }
@@ -340,8 +355,17 @@ impl PicMesh {
                 {
                     0.0
                 } else {
-                    let lo = c[a].saturating_sub(1);
-                    let hi = (c[a] + 1).min(n - 1);
+                    let mut lo = c[a].saturating_sub(1);
+                    let mut hi = (c[a] + 1).min(n - 1);
+                    // A conductor surface uses its vacuum side only; a central
+                    // difference into thick metal would halve the field.
+                    if self.fixed[i] && lo < c[a] && hi > c[a] {
+                        match (self.fixed[i - strides[a]], self.fixed[i + strides[a]]) {
+                            (true, false) => lo = c[a],
+                            (false, true) => hi = c[a],
+                            _ => {}
+                        }
+                    }
                     -(self.potential[i + (hi - c[a]) * strides[a]]
                         - self.potential[i - (c[a] - lo) * strides[a]])
                         / ((hi - lo) as f64 * self.grid.spacing[a])
@@ -352,7 +376,7 @@ impl PicMesh {
             .iter()
             .map(|&p| {
                 let mut e = [0.0; 3];
-                for (i, w) in self.stencil(p)? {
+                for (i, w) in self.stencil(p, false)? {
                     for (a, v) in e.iter_mut().enumerate() {
                         *v += w * self.electric[i][a];
                     }

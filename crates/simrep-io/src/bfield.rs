@@ -105,7 +105,38 @@ fn numbers(line: &str, delimiter: Option<char>) -> Result<Vec<f64>, std::num::Pa
         .collect()
 }
 
+/// Spell micro as `u` and SI flux-density products as tesla, so that splitting
+/// the header into words cannot leave a bare `T` or `m` behind.
+fn normalize_units(header: &str) -> String {
+    let mut header = header.replace(['\u{b5}', '\u{3bc}'], "u");
+    for power in ["m^2", "m\u{b2}", "m2", "m**2"] {
+        for product in ["V*s/", "V.s/", "V s/", "Vs/", "Wb/"] {
+            header = header.replace(&format!("{product}{power}"), "T");
+        }
+    }
+    header
+}
+
+/// Declared units that would otherwise silently become the mm/G defaults.
+fn reject_unsupported_units(header: &str, length: bool, flux: bool) -> io::Result<()> {
+    let header = normalize_units(header).to_ascii_lowercase();
+    let units = [("um", length), ("nm", length), ("km", length)]
+        .into_iter()
+        .chain([("ut", flux), ("nt", flux), ("kg", flux)]);
+    for (unit, needed) in units {
+        if needed
+            && (header.contains(&format!("[{unit}]")) || header.contains(&format!("({unit})")))
+        {
+            return Err(invalid(format!(
+                "unsupported magnetic map unit [{unit}] in the header; re-export with mm, cm, m or inch and G, mT or T, or override with explicit units after converting the values"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn units(header: &str) -> (Option<LengthUnit>, Option<FluxUnit>) {
+    let header = normalize_units(header);
     let header = header
         .lines()
         .filter(|line| {
@@ -199,6 +230,14 @@ fn column_units(
         let labels: Vec<_> = label.split(delimiter).collect();
         if columns.iter().any(|&i| i >= labels.len()) {
             continue;
+        }
+        for (position, &i) in columns.iter().enumerate() {
+            let coordinate = position < coordinate_count;
+            reject_unsupported_units(
+                labels[i],
+                coordinate && options.length_unit.is_none(),
+                !coordinate && options.flux_unit.is_none(),
+            )?;
         }
         let selected: Vec<_> = columns.iter().map(|&i| units(labels[i])).collect();
         if !labels.iter().any(|label| {
@@ -370,6 +409,11 @@ pub fn parse(text: &str, options: &ReadOptions) -> io::Result<MagneticGrid> {
         }
         None => (None, None, header),
     };
+    reject_unsupported_units(
+        &global_header,
+        options.length_unit.or(label_length).is_none(),
+        options.flux_unit.or(label_flux).is_none(),
+    )?;
     let (header_length, header_flux) = units(&global_header);
     let length_unit = options
         .length_unit
@@ -471,6 +515,48 @@ pub fn parse(text: &str, options: &ReadOptions) -> io::Result<MagneticGrid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_flux_units_are_converted_or_rejected_not_misread() {
+        let parse_header = |header: &str| {
+            parse(
+                &format!("{header}\n0 0 0 1 2 3\n1 0 0 1 2 3\n"),
+                &ReadOptions::default(),
+            )
+        };
+        // CST exports flux density in Vs/m^2, which is the tesla.
+        for unit in ["Vs/m^2", "V s/m^2", "V*s/m^2", "Wb/m^2", "Wb/m\u{b2}", "T"] {
+            let grid = parse_header(&format!(
+                "x [mm]  y [mm]  z [mm]  Bx [{unit}]  By [{unit}]  Bz [{unit}]"
+            ))
+            .unwrap();
+            assert_eq!(grid.values_gauss[0], [1e4, 2e4, 3e4], "{unit}");
+            assert_eq!(grid.spacing_mm[0], 1.0, "{unit}");
+        }
+        for unit in ["\u{b5}T", "\u{3bc}T", "uT", "nT", "kG"] {
+            for header in [
+                format!("x [mm]  y [mm]  z [mm]  Bx [{unit}]  By [{unit}]  Bz [{unit}]"),
+                format!("% x (mm),y (mm),z (mm),Bx ({unit}),By ({unit}),Bz ({unit})"),
+            ] {
+                assert!(parse_header(&header).is_err(), "{header}");
+            }
+        }
+        for unit in ["\u{b5}m", "um", "nm", "km"] {
+            let header = format!("x [{unit}]  y [{unit}]  z [{unit}]  Bx [T]  By [T]  Bz [T]");
+            assert!(parse_header(&header).is_err(), "{header}");
+        }
+        // An explicit override remains authoritative.
+        let grid = parse(
+            "x [um] Bx [uT]\n0 0 0 1 2 3\n1 0 0 1 2 3\n",
+            &ReadOptions {
+                length_unit: Some(LengthUnit::Mm),
+                flux_unit: Some(FluxUnit::Gauss),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(grid.values_gauss[0], [1.0, 2.0, 3.0]);
+    }
 
     #[test]
     fn auxiliary_columns_do_not_override_selected_grid_units() {

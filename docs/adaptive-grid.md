@@ -142,7 +142,8 @@ the additive correction reuses the established multigrid transfers.
 Every iteration checks the true recomputed CSR residual, not just the
 recursive CG residual. `--max-cycles` caps CG iterations for adaptive runs.
 The reported relative residual is the infinity norm of the assembled weak
-residual divided by its initial norm; it is not the uniform solver's
+residual divided by its initial norm, with voltages measured from the first
+fixed one so that floating every electrode does not loosen the tolerance; it is not the uniform solver's
 unweighted physical Laplace residual.
 
 ## Files, ghosts, and flight
@@ -231,20 +232,20 @@ passband formula check, not a simulated analyzer transmission curve.
 | Uniform 17^3 | 4,913 | 1,322 | 39,304 | 0 | 2.469 | 1.276923077e-2 | 5.259115263e-1 | 0.4406291385 |
 | Uniform 33^3 | 35,937 | 9,988 | 287,496 | 0 | 10.684 | 4.792431593e-3 | 5.117640249e-1 | 0.4354351675 |
 | Uniform 65^3 | 274,625 | 77,065 | 2,197,000 | 0 | 62.867 | 7.742340517e-4 | 1.989182956e-1 | 0.4343671490 |
-| Base 17^3 + manual factor-2 patch | 29,302 | 9,964 | 234,416 | 1,299,336 | 11.151 | 4.792431593e-3 | 5.118709177e-1 | 0.4354676641 |
-| Base 17^3 + auto factor-2 patch | 40,850 | 9,988 | 326,800 | 1,302,600 | 10.746 | 4.792431593e-3 | 5.117640261e-1 | 0.4354351675 |
+| Base 17^3 + manual factor-2 patch | 29,302 | 9,988 | 234,416 | 1,302,600 | 11.151 | 4.792431593e-3 | 5.117640209e-1 | 0.4354351674 |
+| Base 17^3 + auto factor-2 patch | 40,850 | 9,988 | 326,800 | 1,302,600 | 10.746 | 4.792431593e-3 | 5.117640209e-1 | 0.4354351674 |
 
 The shell patch is `[0,0,0]..[0.875,0.875,0.875]`, covering the entire octant
 gap. Its potential accuracy matches uniform 33^3 in this test, with 18.46%
 fewer stored solver nodes. The exact passband is `0.4340418353576 eV/e`;
-the adaptive field check differs by 0.329%. This field error is not an energy
+the adaptive field check differs by 0.321%. This field error is not an energy
 acceptance tolerance for trajectories. CSR storage alone exceeds the uniform
 fine potential vector. In this re-measurement neither adaptive variant
 establishes a compute reduction over uniform 33^3.
 
 Automatic surface marking merges 45 candidate boxes into `[0,0,0]..[1,1,1]`.
 At matched potential accuracy, it therefore stores the uniform 33^3 patch
-plus the 4,913-node base. Its 26 CG/MG iterations compare with 9 uniform
+plus the 4,913-node base. Its 28 CG/MG iterations compare with 9 uniform
 multigrid cycles. The analytic shell result is a spherical-analyzer field
 check; no trajectory acceptance or energy-resolution accuracy is inferred.
 
@@ -262,8 +263,8 @@ seven fixed potential probes with a finer Cartesian reference.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Uniform h=2 mm | 20,286 | 11,454 | 162,288 | 0 | 14.700 | 0.3897018322 |
 | Uniform h=1 mm | 152,971 | 92,807 | 1,223,768 | 0 | 62.818 | 0.5460012793 |
-| h=2 mm + manual h=1 mm gap patches | 57,268 | 28,904 | 458,144 | 4,052,520 | 76.105 | 0.6136473805 |
-| Wider manual h=1 mm patches | 84,164 | 42,992 | 673,312 | 5,941,352 | 88.911 | 0.5509113444 |
+| h=2 mm + manual h=1 mm gap patches | 57,268 | 28,904 | 458,144 | 4,052,520 | 76.105 | 0.6135241424 |
+| Wider manual h=1 mm patches | 84,164 | 42,992 | 673,312 | 5,941,352 | 88.911 | 0.5507675696 |
 | h=2 mm + auto h=1 mm patch | 173,257 | 92,807 | 1,386,056 | 12,341,728 | 141.097 | 0.5460012821 |
 | Reference h=0.5 mm | 1,187,541 | 747,941 | 9,500,328 | 0 | 330.133 | reference |
 
@@ -272,7 +273,7 @@ slower and has a larger worst probe error. Uniform refinement is
 also nonmonotonic at these probes because surface snapping and the sampling
 locations change relative to the grid. The dominant adaptive error is at
 `[31,16,0]`, near the central electrode edge. At gap centers `[29,0,0]` and
-`[57,0,0]`, adaptive errors are 0.01679735 and 0.01736337 V. This study does
+`[57,0,0]`, adaptive errors are 0.01681573 and 0.01738196 V. This study does
 not establish a general adaptive accuracy or speed advantage.
 
 Automatic marking merges 740 surface/gap candidates into the whole Cartesian
@@ -285,13 +286,13 @@ matched-h=1 mm comparison.
 
 | Probe mm | Manual gap-patch V | Fine-reference V |
 | --- | ---: | ---: |
-| [29,0,0] | 52.93014632 | 52.94694367 |
-| [29,10,0] | 53.74320733 | 53.75365962 |
-| [29,16,0] | 54.68595945 | 54.68573295 |
-| [31,16,0] | 83.75680305 | 83.14315567 |
-| [43,0,0] | 84.09357740 | 84.29749552 |
-| [57,0,0] | 52.90566789 | 52.92303126 |
-| [57,16,0] | 54.68230015 | 54.68212036 |
+| [29,0,0] | 52.93012794 | 52.94694367 |
+| [29,10,0] | 53.74319242 | 53.75365962 |
+| [29,16,0] | 54.68595299 | 54.68573295 |
+| [31,16,0] | 83.75667981 | 83.14315567 |
+| [43,0,0] | 84.09346018 | 84.29749552 |
+| [57,0,0] | 52.90564930 | 52.92303126 |
+| [57,16,0] | 54.68229363 | 54.68212036 |
 
 ### Why the prototype costs more and can be less accurate
 
@@ -302,8 +303,8 @@ The instrumented single-run phases are:
 
 | Solve | CG / MG applications | CSR products | Assembly ms | Transfer setup ms | MG hierarchy ms | Preconditioning ms | CSR multiply ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Manual sphere | 26 / 26 | 52 | 22.722 | 0.944 | 0.993 | 7.688 | 2.345 |
-| Auto sphere | 26 / 26 | 52 | 15.352 | 0.612 | 0.810 | 7.258 | 2.113 |
+| Manual sphere | 28 / 28 | 56 | 22.722 | 0.944 | 0.993 | 7.688 | 2.345 |
+| Auto sphere | 28 / 28 | 56 | 15.352 | 0.612 | 0.810 | 7.258 | 2.113 |
 | Manual einzel | 35 / 35 | 70 | 44.588 | 1.656 | 4.085 | 56.528 | 14.729 |
 | Wider einzel | 34 / 34 | 68 | 66.170 | 2.526 | 3.821 | 58.212 | 23.502 |
 | Auto einzel | 28 / 28 | 56 | 134.941 | 5.491 | 3.076 | 78.287 | 48.557 |
@@ -327,21 +328,24 @@ not a controlled speedup measurement.
 
 Interface placement also matters: moving x=24..34/52..62 to
 x=20..38/48..66, with the same fine h and transverse extent, reduces the
-worst probe error from 0.613647 to 0.550911 V. It adds unknowns and increases
+worst probe error from 0.613524 to 0.550768 V. It adds unknowns and increases
 compute time; a narrower patch is not automatically an accurate patch.
 The potential near `[31,16,0]` is sensitive to the coarse trace only a few
 fine cells from the electrode edge.
 
-There is a separate surface-mask confound. `CutCells::new_patch` inherits
-`snap_distance = 2 h^2 / L`, but L is the *patch* maximum extent. Both manual
-einzel patches use L=40 mm and snap=0.05 mm, whereas uniform h=1 uses
-L=90 mm and snap=0.022222 mm. Thus identical fine h need not produce identical
-snapped conductor masks. The wider-patch experiment keeps the same 0.05 mm
-snap and still improves error, so the whole error difference cannot be
-attributed to snapping. Changing that policy needs a physical-domain scale
-passed into cut-cell preparation and a subcell-phase convergence ladder;
-it is documented rather than silently changing the established cut-cell
-contract in this feature.
+Surface masks use one physical length. `CutCells::new_patch` receives the
+base grid, and `snap_distance = 2 h^2 / L` takes L from that domain, not from
+the patch. A patch thus snaps exactly like a uniform grid of its own spacing
+over the whole domain, whatever its size. It snaps `factor^2` times closer
+than the base, so a patch never fixes a node that is free in the base, and
+hanging nodes follow the base trace as before. Earlier versions used the patch
+extent: surfaces 0.1 h outside base nodes then gave 0.41 V error on a
+100 V gap for patches of one to four base cells, where the linear solution is
+now reproduced to 1e-7 V. For the einzel patches the snap distance changed from
+0.05 to 0.022222 mm (that of uniform h=1) and the worst probe error only from
+0.613647 to 0.613524 V, so snapping was not the cause of that error.
+The tables' node, unknown, CSR and error columns were re-measured with this
+rule; timing columns remain those of the original run.
 
 Finally, a cylindrical r=19 mm mirror and a square `[-20,20]^2` exterior
 are different boundary-value problems. The h=0.5 mm cylindrical reference
@@ -350,8 +354,8 @@ This finite-grid comparison includes discretization differences and is not
 a certified pure boundary-condition error. It prevents treating the
 Cartesian probe results as cylindrical/SIMION parity.
 
-The next solver changes should be measured separately: preserve a common
-physical snap scale; build a patch-aware multilevel/FAC correction rather
+The next solver changes should be measured separately: build a
+patch-aware multilevel/FAC correction rather
 than one coarse MG plus diagonal fine smoothing; cache voltage-independent
 composite geometry, CSR and transfers across bases; and replace per-energy
 ordered-map insertion with deterministic sorted sparse accumulation.

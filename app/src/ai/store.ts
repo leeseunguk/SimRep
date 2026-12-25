@@ -78,6 +78,8 @@ export const useAi = create<AiState>()(() => ({
 const set = useAi.setState;
 const get = useAi.getState;
 const code = (err: unknown) => (err instanceof AiError ? err.code : "PROVIDER_ERROR");
+/** The bridge restarted (it lost its sessions): this one can only be started again. */
+const sessionLost = (err: unknown) => err instanceof AiError && err.message === "Unknown chat session.";
 
 onAiEvent((e) => {
   const s = get();
@@ -211,14 +213,18 @@ export async function send(text: string): Promise<void> {
       set({ starting: true });
       // A continued chat's new provider session gets the old chat's summary as its first context.
       const context = get().saved?.context;
-      const started = await request("chat.start", { provider: s.provider, workspace, language: useApp.getState().lang, approvalMode: approvalModeOf(get()), ...(s.model && { model: s.model }), ...(account && { account }), ...(context && { context }) });
-      session = { id: started.sessionId, provider: started.provider, model: started.model, workspace: started.workspace, account };
+      const mode = approvalModeOf();
+      const started = await request("chat.start", { provider: s.provider, workspace, language: useApp.getState().lang, approvalMode: mode, ...(s.model && { model: s.model }), ...(account && { account }), ...(context && { context }) });
+      session = { id: started.sessionId, provider: started.provider, model: started.model, workspace, account }; // the folder as asked for: the bridge answers its real path
       const current = get().saved;
       set({ chat: { ...get().chat, session }, saved: current && { ...current, context: undefined } });
+      // The approval switch was used while the session was starting: no turn runs in the old mode.
+      if (approvalModeOf() !== mode) await request("chat.setApprovalMode", { sessionId: session.id, mode: approvalModeOf() });
     }
     await request("chat.send", { sessionId: session!.id, text });
   } catch (err) {
-    set({ chat: { ...addError(get().chat, s.provider, code(err)), running: false } });
+    const chat = addError(get().chat, s.provider, code(err));
+    set({ chat: { ...chat, running: false, ...(sessionLost(err) && { session: null }) } });
   } finally {
     set({ starting: false });
   }
@@ -231,6 +237,12 @@ export async function cancel(): Promise<void> {
   try {
     await request("chat.cancel", { sessionId: session.id });
   } catch (err) {
+    if (sessionLost(err)) {
+      // No `done` will come for this turn.
+      const chat = applyEvent(get().chat, { type: "done", provider: session.provider, sessionId: session.id, status: "interrupted" });
+      set({ chat: { ...chat, session: null } });
+      return;
+    }
     set({ chat: addError(get().chat, session.provider, code(err)) });
   }
 }

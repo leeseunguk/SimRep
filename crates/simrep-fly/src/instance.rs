@@ -256,6 +256,11 @@ impl InstanceField {
         Ok(self)
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn has_adaptive(&self) -> bool {
+        self.adaptive.is_some()
+    }
+
     pub fn with_adaptive(mut self, field: crate::AdaptiveField) -> Self {
         let field = if let Some(surface) = &self.surface
             && self.surface_domain.is_some()

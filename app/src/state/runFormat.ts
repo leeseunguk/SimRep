@@ -22,6 +22,8 @@ export const RUN_FORMAT = "simrep-run";
 export const RUN_VERSION = 1;
 export const DEFAULT_KEEP_RUNS = 50;
 export const DEFAULT_RUN_CAP_MB = 200;
+/** Largest run that can be read back (MAX_READ_BYTES in src-tauri/src/projectdir.rs): caps above it act as this. */
+export const MAX_RUN_CAP_MB = 256;
 
 /** End-state integration settings of every flight (src-tauri/src/fly.rs `terminal_options`). */
 export const FLIGHT_TOLERANCES = { relativeTolerance: 1e-8, positionToleranceMm: 1e-8, velocityToleranceMmPerUs: 1e-8, initialStepUs: 0.001, maxStepUs: 0.1 } as const;
@@ -81,7 +83,7 @@ export interface RunRecord {
   settingsHash: string;
   metrics: RunMetrics;
   header: FlightHeader;
-  stored: { results: boolean; trajectories: boolean; velocities: boolean; bytes: number; dropped: "trajectories" | "results" | null };
+  stored: { results: boolean; trajectories: boolean; velocities: boolean; bytes: number; /** What the size cap left out ("memory": the results were gone before the project was saved). */ dropped: "trajectories" | "results" | "memory" | null };
 }
 
 // ------------------------------------------------------------------------------- hashing
@@ -237,6 +239,7 @@ export function flightFromStored(header: FlightHeader, r: StoredResults, t: { of
 export function planStorage(n: number, points: number, velocities: boolean, capBytes: number): { results: boolean; trajectories: boolean; bytes: number; dropped: RunRecord["stored"]["dropped"] } {
   const results = resultsBytes(n, velocities);
   const paths = trajectoryBytes(n, points);
+  capBytes = Math.min(capBytes, MAX_RUN_CAP_MB * 1024 * 1024);
   if (results + paths <= capBytes) return { results: true, trajectories: true, bytes: results + paths, dropped: null };
   if (results <= capBytes) return { results: true, trajectories: false, bytes: results, dropped: "trajectories" };
   return { results: false, trajectories: false, bytes: 0, dropped: "results" };

@@ -137,16 +137,17 @@ export type RefineMessage =
   | { type: "cancelled" }
   | { type: "error"; message: string; reason: Reason | null };
 
-/** `voltages` ([electrode number, V]) go into the .pa0 written for a .pa# (default 0 V). */
+/** `voltages` ([electrode number, V]) go into the .pa0 written for a .pa# (default 0 V); `overwrite`: existing files it may replace. */
 export async function refineStart(
   id: string,
   outputDir: string | null,
   device: RefineDevice,
   onMessage: (m: RefineMessage | ArrayBuffer) => void,
   voltages: [number, number][] = [],
+  overwrite: string[] = [],
 ): Promise<number> {
   const channel = new Channel<RefineMessage | ArrayBuffer>(onMessage);
-  return invoke<number>("refine_start", { request: { id, outputDir, device, voltages }, channel });
+  return invoke<number>("refine_start", { request: { id, outputDir, device, voltages, overwrite }, channel });
 }
 
 export function refineCancel(job: number): Promise<void> {
@@ -274,6 +275,8 @@ export interface BuildRequest {
   stem: string;
   sidecar: boolean;
   cadSurface: CadSurface;
+  /** Existing files the user agreed to replace (scene/overwrite.ts). */
+  overwrite: string[];
 }
 
 export interface BuildResult {
@@ -301,8 +304,8 @@ export type ExportWhat =
   | { kind: "isosurface"; potential: number; surface: SurfaceOptions }
   | { kind: "pa"; format: (typeof PA_EXPORT_FORMATS)[number] };
 
-/** Writes an export of array `id`; resolves to the file names written. */
-export function exportArray(request: { id: string; path: string; voltages: [number, number][]; placement: Placement | null; what: ExportWhat }): Promise<string[]> {
+/** Writes an export of array `id`; resolves to the file names written. `overwrite`: existing files next to `path` it may replace. */
+export function exportArray(request: { id: string; path: string; voltages: [number, number][]; placement: Placement | null; what: ExportWhat; overwrite: string[] }): Promise<string[]> {
   return invoke<string[]>("export_array", { request });
 }
 

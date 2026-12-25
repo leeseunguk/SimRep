@@ -177,7 +177,7 @@ function RefineSection({ o, canRefine }: { o: PaObject; canRefine: boolean }) {
       return;
     }
     setConfirm(false);
-    void startRefine(o.id, device);
+    void startRefine(o.id, device, true, [], existing.map((f) => f.name));
   };
   const chooseFolder = async () => {
     const dir = await open({ directory: true, defaultPath: targets?.dir, title: t("refine.folder.pick") });

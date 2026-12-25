@@ -16,6 +16,7 @@ mod iob;
 mod live;
 #[cfg(test)]
 mod options;
+mod overwrite;
 mod pa;
 mod project;
 mod projectdir;

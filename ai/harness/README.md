@@ -130,6 +130,7 @@ replace grid convergence or beam-sampling checks.
 
 Requests containing optimize, optimise, 최적화 or 설계 select the optimize
 recipe and `optimize_design`. The write tool requires approval. A
-budget-exhausted result is a candidate, not an optimum or converged result;
+budget-exhausted result is a candidate, not an optimum or converged result, and
+a completed grid search gives the best grid point, not a proven optimum;
 the verification layer flags unsupported claims. Independently check
 quantities outside the objective and grid convergence. See `mcp/README.md`.

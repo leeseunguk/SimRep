@@ -227,9 +227,9 @@ export async function quietlyAsync<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The current document is the saved one (after save). */
-export function markSaved() {
-  saved = useApp.getState().objects;
+/** `objects` (default: the current ones) are what the project file holds: edits made while they were written stay unsaved. */
+export function markSaved(objects: SceneObject[] = useApp.getState().objects) {
+  saved = objects;
   publish();
   collectSessions();
 }

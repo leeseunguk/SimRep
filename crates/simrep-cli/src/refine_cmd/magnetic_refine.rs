@@ -1,6 +1,4 @@
 use std::{
-    fs::File,
-    io::{BufWriter, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -309,9 +307,9 @@ pub(super) fn run(options: RefineOptions) -> GpuResult<()> {
         }
     };
     let sidecar = options.file.with_extension("mag.json");
-    let mut writer = BufWriter::new(File::create(&sidecar)?);
-    serde_json::to_writer(&mut writer, &header)?;
-    writer.flush()?;
+    simrep_io::replace_file(&sidecar, |writer| -> GpuResult<()> {
+        Ok(serde_json::to_writer(writer, &header)?)
+    })?;
     println!("Wrote {}", sidecar.display());
     output_paths.push(sidecar);
     println!(

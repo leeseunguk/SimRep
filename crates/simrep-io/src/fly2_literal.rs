@@ -237,21 +237,41 @@ impl Parser {
                 "FLY2 particle count must be an integer in 1..10000000",
             ));
         }
+        let given = |keys: &[&str]| {
+            keys.iter()
+                .any(|&k| scalars.contains_key(k) || vectors.contains_key(k))
+        };
+        let pupil = ["pupil", "pupil_position"];
+        for (a, b, names) in [
+            (&pupil[..1], &pupil[1..], "pupil and pupil_position"),
+            (&["position"], &["x", "y", "z"], "position and (x, y, or z)"),
+            (&pupil, &["window"], "pupil and window"),
+            (&["direction"], &["az", "el"], "direction and (az or el)"),
+            (
+                &["pupil", "pupil_position", "window"],
+                &["az", "el", "direction"],
+                "(pupil or window) and (az, el, or direction)",
+            ),
+        ] {
+            if given(a) && given(b) {
+                return Err(invalid(format!("{names} cannot both be defined")));
+            }
+        }
         let position = vectors.get("position").copied().unwrap_or([
             value("x", 0.),
             value("y", 0.),
             value("z", 0.),
         ]);
         let mut direction = vectors.get("direction").copied().unwrap_or([1., 0., 0.]);
-        if let Some(window) = vectors.get("window") {
+        if let Some(velocity) = vectors.get("velocity") {
+            direction = *velocity;
+        } else if let Some(window) = vectors.get("window") {
             direction = std::array::from_fn(|a| position[a] - window[a]);
         } else if let Some(pupil) = vectors
             .get("pupil")
             .or_else(|| vectors.get("pupil_position"))
         {
             direction = std::array::from_fn(|a| pupil[a] - position[a]);
-        } else if let Some(velocity) = vectors.get("velocity") {
-            direction = *velocity;
         } else if scalars.contains_key("az") || scalars.contains_key("el") {
             let az = value("az", 0.).to_radians();
             let el = value("el", 0.).to_radians();
@@ -269,12 +289,10 @@ impl Parser {
             .get("velocity")
             .map(|v| v.iter().map(|x| x * x).sum::<f64>().sqrt())
             .or_else(|| scalars.get("speed").copied());
-        let energy = value(
-            "ke",
-            speed.map_or(0.1, |v| {
-                (0.5 * 1.660538921e-27 / 1.602176565e-19 * 1e6) * mass * v * v
-            }),
-        );
+        // A speed or velocity replaces any KE, as in SIMION.
+        let energy = speed.map_or(value("ke", 0.1), |v| {
+            (0.5 * 1.660538921e-27 / 1.602176565e-19 * 1e6) * mass * v * v
+        });
         let mut particle = ParticleDefinition {
             birth_time_us: value("tob", 0.),
             mass_amu: mass,

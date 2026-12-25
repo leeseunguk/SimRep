@@ -79,6 +79,8 @@ storage order. Shapes support `sphere`, `cylinder`, `box`, `plane`, and
 `simrep_geom::Sdf`: `center`, `radius`, `axis` (0..2), `half_extent`, or unit
 `normal` and `offset`. Unknown fields and invalid dimensions are rejected.
 Regions are sampled at potential nodes; later regions win in overlaps.
+A link between a free and an electrode node uses the free node's epsilon, so
+a region may end exactly at the metal face or continue into the metal.
 
 ## Rust and Python
 
@@ -123,6 +125,16 @@ unlike nodes lies at their midpoint. Geometry sampling does not find a
 subcell material boundary; its interface-position error is generally first
 order. This path does not claim second-order accuracy for arbitrary curved
 dielectric interfaces.
+
+`from_regions` and JSON regions know which nodes are fixed. There a link
+between a free and a fixed node uses the free node's epsilon: metal has no
+permittivity. Averaging with the background sampled at a metal node would
+insert a vacuum half cell. With plates at 0 and 0.6 and epsilon 10 on
+0.3..0.6, that gave 77.27 V at the interface for h=0.1 and 90.06 V for
+h=0.00625; now 89.47 and 90.83 V against the exact 90.91 V. A vacuum gap (or a
+dielectric coating) next to metal is represented once it contains a free
+node; a thinner one is not resolved. `from_nodes` keeps using the values given
+at fixed nodes, so callers should repeat the touching dielectric there.
 
 For SIMION primal-cell epsilon, each node-to-node link lies inside one cell
 in its longitudinal direction. Its coefficient is the arithmetic area

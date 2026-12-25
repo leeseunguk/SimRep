@@ -15,6 +15,7 @@ vi.mock("../scene/simulation", () => ({
     bounds: null, placement: null, durationUs: 1, relativistic: true, precision: "live", collision: "allCorners", draw: 0, surfaces: true,
   }),
   setFlightListener: vi.fn(),
+  setRequestOf: vi.fn(),
 }));
 vi.mock("./projectDir", () => ({
   fileSha256: async (path: string) => {
@@ -84,3 +85,17 @@ for (const changed of ["lens.pa1", "lens.pa_", "lens.cuts.json"]) {
     expect(fieldFiles.get("/p/lens.pa0")).toBe("lens.pa0");
   });
 }
+
+it("does not claim stored results for a run whose data left the memory before the project was saved", async () => {
+  const ids: string[] = [];
+  for (let n = 0; n < 14; n++) ids.push((await recordFlight("lens", flyRequest(array()), { ...flight }))!.id);
+  await saveRuns(project);
+  for (const id of ids) {
+    const record = JSON.parse(new TextDecoder().decode(projectFiles.get(`runs/${id}/run.json`)!)) as { stored: { results: boolean } };
+    expect(record.stored.results).toBe(projectFiles.has(`runs/${id}/results.bin`));
+  }
+  // The history shows what the folder holds.
+  const oldest = useRuns.getState().runs.find((r) => r.id === ids[0]);
+  expect(oldest?.stored).toMatchObject({ results: false, trajectories: false, dropped: "memory" });
+  expect(useRuns.getState().runs.find((r) => r.id === ids[13])?.stored).toMatchObject({ results: true, dropped: null });
+});

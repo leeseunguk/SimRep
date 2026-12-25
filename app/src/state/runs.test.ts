@@ -143,6 +143,14 @@ describe("stored run files", () => {
     expect(planStorage(1000, 50_000, true, all - 1)).toMatchObject({ results: true, trajectories: false, dropped: "trajectories" });
     expect(planStorage(1000, 50_000, true, resultsBytes(1000, true) - 1)).toMatchObject({ results: false, trajectories: false, dropped: "results", bytes: 0 });
   });
+
+  it("plans no file larger than the native core reads back, whatever the cap", () => {
+    const limit = 256 * 1024 * 1024; // MAX_READ_BYTES in src-tauri/src/projectdir.rs
+    const n = 100_000;
+    const points = Math.ceil(limit / 12);
+    expect(planStorage(n, points, true, 2 * limit)).toMatchObject({ results: true, trajectories: false, dropped: "trajectories" });
+    expect(planStorage(Math.ceil(limit / 32), 0, true, 4 * limit)).toMatchObject({ results: false, dropped: "results" });
+  });
 });
 
 describe("settings diff and ids", () => {

@@ -431,9 +431,8 @@ impl Field for MagneticField {
         .or_else(|| self.maps.iter().find_map(|m| m.status(p)))
     }
     fn intersection(&self, a: Vector, b: Vector) -> Option<(f64, SplatReason)> {
-        self.arrays
-            .iter()
-            .filter_map(|f| f.intersection(a, b))
+        self.array_intersection(a, b, false)
+            .into_iter()
             .chain(self.maps.iter().filter_map(|f| f.intersection(a, b)))
             .chain(
                 self.vector_potentials
@@ -442,9 +441,95 @@ impl Field for MagneticField {
             )
             .reduce(|a, b| first_hit(Some(a), Some(b)).unwrap())
     }
+    fn launch_intersection(&self, a: Vector, b: Vector) -> Option<(f64, SplatReason)> {
+        self.array_intersection(a, b, true)
+            .into_iter()
+            .chain(self.maps.iter().filter_map(|f| f.launch_intersection(a, b)))
+            .chain(
+                self.vector_potentials
+                    .iter()
+                    .filter_map(|f| f.launch_intersection(a, b)),
+            )
+            .reduce(|a, b| first_hit(Some(a), Some(b)).unwrap())
+    }
 }
 
 impl MagneticField {
+    /// First pole, bound or workbench-edge event of the magnetic arrays.
+    /// Unbounded arrays together form one volume, as `status` does: leaving
+    /// one array into another is not a splat, leaving their union is.
+    fn array_intersection(&self, a: Vector, b: Vector, launch: bool) -> Option<(f64, SplatReason)> {
+        let single = |f: &MagneticPa| {
+            if launch {
+                f.launch_intersection(a, b)
+            } else {
+                f.intersection(a, b)
+            }
+        };
+        if self.arrays.len() < 2 || self.arrays.iter().all(|f| f.instance.bounds_mm.is_some()) {
+            return self
+                .arrays
+                .iter()
+                .filter_map(single)
+                .reduce(|a, b| first_hit(Some(a), Some(b)).unwrap());
+        }
+        let first = self
+            .arrays
+            .iter()
+            .filter_map(|f| {
+                if f.instance.bounds_mm.is_some() {
+                    single(f)
+                } else {
+                    let (from, to) = (f.instance.local(a), f.instance.local(b));
+                    f.instance.grid.intersect(from, to, false, launch)
+                }
+            })
+            .reduce(|a, b| first_hit(Some(a), Some(b)).unwrap());
+        // `status` applies the first array's rule outside every array.
+        if self.arrays[0].instance.bounds_mm.is_some() {
+            return first;
+        }
+        let edge = self.union_exit(a, b).map(|t| (t, SplatReason::OutsideGrid));
+        first_hit(first, edge)
+    }
+
+    /// Fraction at which a segment leaves every magnetic array.
+    fn union_exit(&self, a: Vector, b: Vector) -> Option<f64> {
+        let delta: Vector = std::array::from_fn(|i| b[i] - a[i]);
+        let length = dot(delta, delta).sqrt();
+        // Bridge placement roundoff between arrays that touch.
+        let gap = 1e-9
+            * self
+                .arrays
+                .iter()
+                .filter_map(Field::spatial_scale_mm)
+                .fold(f64::MAX, f64::min)
+            / length;
+        let mut t = 0.0;
+        loop {
+            let at = |t: f64| std::array::from_fn(|i| a[i] + t * delta[i]);
+            let ahead = (t + gap).min(1.0);
+            let from = if t == 0.0 { a } else { at(ahead) };
+            let start = if t == 0.0 { 0.0 } else { ahead };
+            let mut covered = false;
+            let mut next: f64 = start;
+            for array in self.arrays.iter().filter(|f| f.contains(from)) {
+                covered = true;
+                let grid = &array.instance.grid;
+                let f = grid.exit(array.instance.local(from), array.instance.local(b))?;
+                next = next.max(start + f * (1.0 - start));
+            }
+            if !covered {
+                return Some(t);
+            }
+            if next >= 1.0 {
+                return None;
+            }
+            // At a face, `contains` is inclusive: step on to the next array.
+            t = next.max(ahead);
+        }
+    }
+
     fn sample_with_coils(&self, p: Vector, t: f64, mapped: Option<Vector>) -> FieldSample {
         let active = self.support.as_ref().is_none_or(|s| s.contains(p));
         let mut b = if active { self.uniform_gauss } else { [0.0; 3] };

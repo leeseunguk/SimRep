@@ -134,6 +134,69 @@ fn main() -> GpuResult<()> {
         cylinder_error < 2e-10,
         "GPU cylindrical CIC field error={cylinder_error:e}"
     );
+    // Thick conductors next to the ions, and an annular mesh.
+    let probes: Vec<_> = (0..64)
+        .map(|i| [1.05 + 0.03 * f64::from(i), 0.0, 1.0 + 0.015 * f64::from(i)])
+        .collect();
+    for (dims, geometry, origin_mm) in [
+        ([13, 9, 9], Geometry::Planar, [0.0, -1.0, 0.0]),
+        (
+            [13, 9, 1],
+            Geometry::Cylindrical { radial_origin: 0.5 },
+            [0.0; 3],
+        ),
+        (
+            [15, 9, 1],
+            Geometry::Cylindrical { radial_origin: 0.0 },
+            [0.0; 3],
+        ),
+    ] {
+        let grid = Grid {
+            dims,
+            spacing: [0.25; 3],
+            geometry,
+        };
+        let inner = usize::from(dims[0] == 13) * 3;
+        let fixed: Vec<_> = (0..dims.iter().product())
+            .map(|i| i % dims[0] < inner || i % dims[0] >= dims[0] - 2)
+            .collect();
+        let make = || {
+            PicMesh::new(
+                grid,
+                origin_mm,
+                fixed.clone(),
+                Options {
+                    relative_tolerance: 1e-11,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut positions = probes.clone();
+        if inner > 0 {
+            for p in &mut positions {
+                p[0] = 0.5 + (p[0] - 1.05) * 1.1 + if dims[2] == 1 { 0.5 } else { 0.0 };
+            }
+        }
+        let charges = vec![1e-17; positions.len()];
+        let ratios = vec![1.0; positions.len()];
+        let a = make().field(&positions, &charges, &ratios)?;
+        let b = GpuPic::new(
+            Gpu::from_device(gpu.device().clone(), gpu.queue().clone(), gpu.info.clone()),
+            make(),
+            positions.len(),
+        )?
+        .field(&positions, &charges, &ratios)?;
+        let size = a.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
+        let error = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        println!("GPU PIC thick {dims:?} {geometry:?}: error {error:e} of {size:e}");
+        assert!(size > 0.0 && error < 1e-8 * size);
+    }
     for particle in &mut p[128..] {
         particle.initial.time_us = 0.002;
     }

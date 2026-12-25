@@ -206,13 +206,18 @@ fn solve_in_pool(
         coarse: None,
     };
     let absolute = root.residual(&mut timings);
+    if !scale.is_finite() || !absolute.is_finite() {
+        return Err(invalid(
+            "potentials or sources overflow the discrete operator",
+        ));
+    }
     let mut history = vec![Residual {
         absolute,
         relative: absolute / scale,
     }];
     let mut converged = reached(absolute, scale, options);
     if !converged && options.max_cycles > 0 {
-        root.build_hierarchy();
+        root.build_hierarchy(&hierarchy(grid, usize::MAX)[1..]);
     }
     timings.setup = start.elapsed();
     timings.residual = Duration::ZERO;
@@ -232,6 +237,11 @@ fn solve_in_pool(
         converged = reached(absolute, scale, options);
     }
     timings.solve = solve_start.elapsed();
+    // The residual norm uses f64::max, which discards NaN. A field of NaNs
+    // would otherwise have zero residual and be reported as converged.
+    if !root.x.par_iter().all(|v| v.is_finite()) {
+        return Err(invalid("multigrid produced a non-finite potential"));
+    }
     potential
         .par_iter_mut()
         .zip(&root.x)
@@ -844,7 +854,9 @@ impl Operator {
         if rhs_scale > 0.0 {
             rhs_scale
         } else {
-            fine.axes.iter().map(|a| a.plus[0]).sum::<f64>().max(1.0)
+            // Every grid has an active axis, so this is positive. An absolute
+            // floor here would make convergence depend on the length unit.
+            fine.axes.iter().map(|a| a.plus[0]).sum()
         }
     }
 
@@ -909,6 +921,62 @@ struct Interpolation {
     nodes: [(usize, f64); 2],
 }
 
+/// An axis this many times more widely spaced than the closest one waits.
+/// Point smoothing cannot remove its oscillations at such weak coupling, so
+/// they must stay representable on the next level (semi-coarsening).
+const WEAK_AXIS_RATIO: f64 = 2.5;
+
+/// Grid dimensions of every level, finest first, shared by CPU and GPU.
+///
+/// Comparably coupled axes shrink together, as `0, 2, 4, ..., n-1`. If the
+/// hierarchy has to continue after such an axis reached two nodes, its nodes
+/// are merged, because a two-node axis would dominate every later diagonal.
+/// Nominal spacings double per halving; the uneven last interval of an even
+/// length must not make an isotropic grid look anisotropic.
+///
+/// While an axis waits, an even length ends in a coarse interval of three
+/// fine ones rather than one. A repeated short interval stays strongly coupled
+/// on every level, which hides weak-axis oscillations from point smoothing.
+///
+/// Keeping weak axes makes coarse levels up to four times larger. A level that
+/// would exceed `max_coarse_nodes` (a GPU binding limit) halves every axis
+/// instead: slower convergence is better than refusing the grid.
+pub(crate) fn hierarchy(grid: Grid, max_coarse_nodes: usize) -> Vec<[usize; 3]> {
+    let mut spacing = grid.spacing;
+    let mut levels = vec![grid.dims];
+    loop {
+        let dims = *levels.last().unwrap();
+        let closest = (0..3)
+            .filter(|&a| dims[a] > 1)
+            .map(|a| spacing[a])
+            .fold(f64::INFINITY, f64::min);
+        let strong: [bool; 3] =
+            std::array::from_fn(|a| dims[a] > 1 && spacing[a] < WEAK_AXIS_RATIO * closest);
+        let settled = (0..3).all(|a| dims[a] == 1 || strong[a]);
+        if settled && dims.iter().all(|&n| n <= 4) {
+            return levels;
+        }
+        let halve = |axes: [bool; 3]| -> [usize; 3] {
+            std::array::from_fn(|a| match dims[a] {
+                n if !axes[a] => n,
+                1 | 2 => 1,
+                n if !settled && n % 2 == 0 && n >= 6 => n / 2,
+                n => n / 2 + 1,
+            })
+        };
+        let mut axes = strong;
+        if halve(axes).iter().product::<usize>() > max_coarse_nodes && dims.iter().any(|&n| n > 2) {
+            axes = dims.map(|n| n > 2);
+        }
+        for a in 0..3 {
+            if axes[a] {
+                spacing[a] *= 2.0;
+            }
+        }
+        levels.push(halve(axes));
+    }
+}
+
 struct Transfer {
     fine_dims: [usize; 3],
     coarse_dims: [usize; 3],
@@ -917,19 +985,35 @@ struct Transfer {
 }
 
 impl Transfer {
-    fn new(fine_dims: [usize; 3]) -> Self {
+    /// Per axis, `coarse_dims` keeps every node, every second node plus the
+    /// last (dropping the one before it if so counted), or a single node standing for a constant along the axis.
+    fn new(fine_dims: [usize; 3], coarse_dims: [usize; 3]) -> Self {
         let selected: [Vec<usize>; 3] = std::array::from_fn(|a| {
             let n = fine_dims[a];
+            if coarse_dims[a] == n {
+                return (0..n).collect();
+            }
+            if coarse_dims[a] == 1 {
+                return vec![0];
+            }
             let mut nodes: Vec<_> = (0..n).step_by(2).collect();
             if *nodes.last().unwrap() != n - 1 {
+                if coarse_dims[a] == n / 2 {
+                    nodes.pop();
+                }
                 nodes.push(n - 1);
             }
             nodes
         });
-        let coarse_dims = selected.each_ref().map(|v| v.len());
+        debug_assert_eq!(selected.each_ref().map(|v| v.len()), coarse_dims);
         let interpolation = std::array::from_fn(|a| {
             (0..fine_dims[a])
                 .map(|i| {
+                    if coarse_dims[a] == 1 {
+                        return Interpolation {
+                            nodes: [(0, 1.0), (0, 0.0)],
+                        };
+                    }
                     let hi = selected[a].partition_point(|&node| node < i);
                     if selected[a][hi] == i {
                         Interpolation {
@@ -1026,9 +1110,19 @@ impl Transfer {
                         continue;
                     }
                     let c = coords(i, self.fine_dims);
-                    let lo = c.map(|v| v.saturating_sub(2) / 2);
+                    // Merged axes have a single coarse node, reached by min().
+                    let step: [usize; 3] = std::array::from_fn(|a| {
+                        if self.coarse_dims[a] == self.fine_dims[a] {
+                            1
+                        } else {
+                            2
+                        }
+                    });
+                    let lo = std::array::from_fn::<_, 3, _>(|a| {
+                        (c[a].saturating_sub(2) / step[a]).min(self.coarse_dims[a] - 1)
+                    });
                     let hi = std::array::from_fn::<_, 3, _>(|a| {
-                        (c[a] + 2).div_ceil(2).min(self.coarse_dims[a] - 1)
+                        (c[a] + 2).div_ceil(step[a]).min(self.coarse_dims[a] - 1)
                     });
                     for z in lo[2]..=hi[2] {
                         for y in lo[1]..=hi[1] {
@@ -1157,7 +1251,7 @@ impl CorrectionCycle {
             work: vec![0.0; count],
             coarse: None,
         };
-        level.build_hierarchy();
+        level.build_hierarchy(&hierarchy(cuts.grid, usize::MAX)[1..]);
         Self(level)
     }
 
@@ -1185,11 +1279,11 @@ impl Level {
         1 + self.coarse.as_ref().map_or(0, |(_, next)| next.depth())
     }
 
-    fn build_hierarchy(&mut self) {
-        if self.operator.dims().iter().all(|&n| n <= 4) {
+    fn build_hierarchy(&mut self, coarser: &[[usize; 3]]) {
+        let Some((&coarse_dims, coarser)) = coarser.split_first() else {
             return;
-        }
-        let transfer = Transfer::new(self.operator.dims());
+        };
+        let transfer = Transfer::new(self.operator.dims(), coarse_dims);
         let operator = transfer.galerkin(&self.operator);
         let count = transfer.coarse_dims.iter().product();
         let mut coarse = Self {
@@ -1199,7 +1293,7 @@ impl Level {
             work: vec![0.0; count],
             coarse: None,
         };
-        coarse.build_hierarchy();
+        coarse.build_hierarchy(coarser);
         self.coarse = Some((transfer, Box::new(coarse)));
     }
 
@@ -1296,6 +1390,54 @@ impl Level {
 mod tests {
     use super::*;
 
+    fn halved(n: usize) -> usize {
+        if n <= 2 { n } else { n / 2 + 1 }
+    }
+
+    #[test]
+    fn hierarchy_keeps_isotropic_grids_and_treats_stiff_axes() {
+        // Comparable axes and spacings: halve everything until n <= 4.
+        for dims in [[129, 129, 129], [513, 300, 1], [121, 61, 61], [40, 33, 29]] {
+            for spacing in [[1.0; 3], [1.0, 0.5, 0.7]] {
+                let grid = Grid {
+                    dims,
+                    spacing,
+                    geometry: Geometry::Planar,
+                };
+                let mut expected = vec![dims];
+                while expected.last().unwrap().iter().any(|&n| n > 4) {
+                    expected.push(expected.last().unwrap().map(halved));
+                }
+                assert_eq!(hierarchy(grid, usize::MAX), expected);
+            }
+        }
+        let levels = |dims, spacing, limit| {
+            hierarchy(
+                Grid {
+                    dims,
+                    spacing,
+                    geometry: Geometry::Planar,
+                },
+                limit,
+            )
+        };
+        assert_eq!(
+            levels([17, 2, 1], [1.0; 3], usize::MAX),
+            [[17, 2, 1], [9, 1, 1], [5, 1, 1], [3, 1, 1]]
+        );
+        assert_eq!(
+            levels([9, 9, 1], [1.0, 0.25, 1.0], usize::MAX),
+            [[9, 9, 1], [9, 5, 1], [5, 3, 1], [3, 2, 1]]
+        );
+        // The first level cannot hold 9x5 nodes, so both axes shrink there.
+        assert_eq!(
+            levels([9, 9, 1], [1.0, 0.25, 1.0], 25)[..2],
+            [[9, 9, 1], [5, 5, 1]]
+        );
+        // A limit nothing satisfies still terminates; the caller rejects it.
+        assert!(levels([9, 2, 2], [1.0; 3], 0).len() < 8);
+    }
+
     #[test]
     fn cut_galerkin_preserves_symmetry_and_positive_energy() {
         use simrep_geom::{Electrode, Sdf};
@@ -1362,7 +1504,7 @@ mod tests {
                 }
                 assert!(energy > 0.0);
                 assert!((xy - yx).abs() < 1e-12 * energy);
-                let transfer = Transfer::new(operator.dims());
+                let transfer = Transfer::new(operator.dims(), operator.dims().map(halved));
                 let coarse = transfer.galerkin(&operator);
                 let cn = transfer.coarse_dims.iter().product();
                 let v: Vec<f64> = (0..cn).map(|i| (i as f64 * 0.31).sin()).collect();
@@ -1450,12 +1592,21 @@ mod tests {
 
     #[test]
     fn regular_region_reuse_matches_full_masked_galerkin_assembly() {
-        let dims = [22, 19, 16];
+        // Every axis halved, then with one axis kept, and one merged.
+        let halve = [22, 19, 16].map(halved);
+        check_region_reuse(&[[22, 19, 16], halve, halve.map(halved)]);
+        check_region_reuse(&[[22, 19, 16], [12, 19, 9], [7, 19, 5]]);
+        check_region_reuse(&[[22, 19, 16], [11, 19, 8], [6, 19, 4]]);
+        check_region_reuse(&[[22, 19, 2], [12, 10, 1], [7, 10, 1]]);
+    }
+
+    fn check_region_reuse(levels: &[[usize; 3]; 3]) {
+        let dims = levels[0];
         let count = dims.iter().product();
         let fixed: Vec<_> = (0..count)
             .map(|i| {
                 let [x, y, z] = coords(i, dims);
-                x == 0 || (x == 11 && y == 8 && (5..9).contains(&z))
+                x == 0 || (x == 11 && y == 8 && (z == 1 || (5..9).contains(&z)))
             })
             .collect();
         let fine = Operator::Fine(Box::new(Fine::new(
@@ -1466,9 +1617,9 @@ mod tests {
             },
             fixed,
         )));
-        let mut transfer = Transfer::new(dims);
         let mut operator = fine;
-        for _ in 0..2 {
+        for pair in levels.windows(2) {
+            let transfer = Transfer::new(pair[0], pair[1]);
             let coarse = transfer.galerkin(&operator);
             let Operator::Coarse { rows, .. } = &coarse else {
                 unreachable!()
@@ -1489,7 +1640,6 @@ mod tests {
                 });
                 assert_eq!(rows.get(i).map(f64::to_bits), expected.map(f64::to_bits));
             }
-            transfer = Transfer::new(transfer.coarse_dims);
             operator = coarse;
         }
     }
@@ -1510,7 +1660,7 @@ mod tests {
                 },
                 fixed,
             )));
-            let transfer = Transfer::new(dims);
+            let transfer = Transfer::new(dims, dims.map(halved));
             let coarse = transfer.galerkin(&fine);
             let n = transfer.coarse_dims.iter().product();
             let x: Vec<_> = (0..n).map(|i| (i as f64 * 0.17).sin()).collect();

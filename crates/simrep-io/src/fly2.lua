@@ -71,6 +71,12 @@ function Source:iterator()
     return self.get(i)
   end
 end
+-- SIMION samples a distribution or sequence object by calling it.
+function Source:__call()
+  local next=rawget(self,'_next')
+  if not next then next=self:iterator(); rawset(self,'_next',next) end
+  return next()
+end
 function distribution(f)
   assert(type(f)=='function', 'distribution requires a function')
   return source(nil,f,true)
@@ -199,7 +205,13 @@ function standard_beam(t)
   assert(type(t)=='table', 'standard_beam requires a table')
   for k in pairs(t) do assert(known[k], 'unsupported standard_beam field '..tostring(k)) end
   if t.n then integer(t.n) end
-  if t.pupil_position then t.pupil=t.pupil_position end
+  local function exclusive(a,b,names) assert(not (a and b), names..' cannot both be defined') end
+  exclusive(t.pupil,t.pupil_position,'pupil and pupil_position')
+  if t.pupil_position then t.pupil,t.pupil_position=t.pupil_position,nil end
+  exclusive(t.position,t.x or t.y or t.z,'position and (x, y, or z)')
+  exclusive(t.pupil,t.window,'pupil and window')
+  exclusive(t.direction,t.az or t.el,'direction and (az or el)')
+  exclusive(t.pupil or t.window,t.az or t.el or t.direction,'(pupil or window) and (az, el, or direction)')
   t._standard_beam=true
   return t
 end
@@ -244,17 +256,17 @@ function _finish_particles()
       row.cwf=row.cwf or 1
       row.color=row.color or 0
       row.position=row.position or vector(row.x or 0,row.y or 0,row.z or 0)
-      if row.window then
-        row.direction=sub(row.position,row.window)
+      if row.velocity then row.direction=row.velocity
+      elseif row.window then row.direction=sub(row.position,row.window)
       elseif row.pupil then row.direction=sub(row.pupil,row.position)
-      elseif row.velocity then row.direction=row.velocity
       elseif row.az or row.el then row.direction=vector(polar3d_to_rect3d(1,row.az or 0,row.el or 0))
       end
       row.direction=norm(row.direction or vector(1,0,0))
       local speed=row.speed
       if row.velocity then speed=sqrt(row.velocity[1]^2+row.velocity[2]^2+row.velocity[3]^2) end
       -- SIMION uses the 2010 CODATA amu and elementary charge constants.
-      row.ke=row.ke or (speed and (0.5*1.660538921e-27/1.602176565e-19*1e6)*row.mass*speed^2) or 0.1
+      -- A speed or velocity replaces any KE, as in SIMION.
+      row.ke=speed and (0.5*1.660538921e-27/1.602176565e-19*1e6)*row.mass*speed^2 or row.ke or 0.1
       assert(finite(row.color), 'color must be finite')
       row.color=(row.color>=0 and math.floor(row.color) or math.ceil(row.color))%16
       _emit(coordinates,row)

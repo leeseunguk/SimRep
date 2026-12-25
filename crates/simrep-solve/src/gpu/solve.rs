@@ -227,8 +227,7 @@ impl HostFine {
         } else {
             (0..3)
                 .map(|a| self.axes[self.offsets[a] as usize + 1])
-                .sum::<f64>()
-                .max(1.0 / self.normalization)
+                .sum()
         }
     }
 
@@ -473,14 +472,10 @@ impl Gpu {
         let cut_data = fine.cut_data();
         let scale = fine.scale(&host_x, mask);
         let kernels = Kernels::new(self)?;
-        let mut dims = vec![grid.dims];
-        while dims.last().unwrap().iter().any(|&n| n > 4) {
-            dims.push(
-                dims.last()
-                    .unwrap()
-                    .map(|n| if n <= 2 { n } else { n / 2 + 1 }),
-            );
-        }
+        let dims = crate::mg::hierarchy(
+            grid,
+            (self.device.limits().max_storage_buffer_binding_size / 108) as usize,
+        );
         // Check every large binding before allocating/uploading any of them.
         for (i, d) in dims.iter().enumerate() {
             let count = d.iter().product::<usize>() as u64;

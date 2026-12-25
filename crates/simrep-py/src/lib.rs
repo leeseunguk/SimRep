@@ -34,6 +34,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(refine::refine, module)?)?;
     module.add_function(wrap_pyfunction!(geometry::refine_geometry, module)?)?;
     module.add_function(wrap_pyfunction!(flight::read_particles, module)?)?;
+    module.add_function(wrap_pyfunction!(flight::check_cuts, module)?)?;
+    module.add_function(wrap_pyfunction!(flight::write_text, module)?)?;
     module.add_function(wrap_pyfunction!(flight::fly, module)?)?;
     Ok(())
 }

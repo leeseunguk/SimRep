@@ -3,13 +3,14 @@ import { isTauri } from "@tauri-apps/api/core";
 import { autoBins, extent, extentAt, heat, histogram, indicesOf, landed, mapWindow, padRange, planeAxes, runOf, select, surfaceKey, type MapAxis, type RunData } from "../results/analysis";
 import { flightVelocities, type FlyRequest } from "../scene/backend";
 import type { Flight } from "../scene/flight";
-import { flyRequest, setFlightListener } from "../scene/simulation";
+import { flyRequest, setFlightListener, setRequestOf } from "../scene/simulation";
 import { deleteProjectFile, fileSha256, listProjectFiles, readProjectFile, readProjectText, writeProjectFile } from "./projectDir";
 import { fieldFingerprint } from "./fieldFingerprint";
 import {
   DEFAULT_KEEP_RUNS,
   DEFAULT_RUN_CAP_MB,
   FLIGHT_TOLERANCES,
+  MAX_RUN_CAP_MB,
   RUN_FORMAT,
   RUN_ID,
   RUN_VERSION,
@@ -94,6 +95,9 @@ export const useRuns = create<RunsState>()(() => ({ project: null, config: DEFAU
 const held = new Map<string, Held>();
 /** Which run a shown flight object is (so a save can point at it). */
 const runOfFlight = new WeakMap<Flight, string>();
+
+/** Counts opened histories: async work started for an earlier project must not touch the current one. */
+let epoch = 0;
 
 const runDir = (id: string) => `runs/${id}`;
 
@@ -229,12 +233,20 @@ async function buildRecord(o: PaObject, request: FlyRequest, flight: Flight, vel
 
 const recordJson = (r: StoredRun) => JSON.stringify(r, null, 1);
 
-/** Writes a run's files into `project`'s folder (from memory, or copied from `from`'s folder). */
+/**
+ * Writes a run's files into `project`'s folder (from memory, or copied from `from`'s folder). A run
+ * whose data is gone (see `hold`) is stored, and from then on listed, without its results.
+ */
 async function writeRun(r: StoredRun, project: string, from: string | null = null): Promise<void> {
   const h = held.get(r.id);
   if (r.stored.results) {
     const results = h ? encodeResults(h.flight, h.velocities) : from ? await readProjectFile(`${runDir(r.id)}/results.bin`, from) : null;
     if (results) await writeProjectFile(`${runDir(r.id)}/results.bin`, results, project);
+    else {
+      const stored: StoredRun["stored"] = { results: false, trajectories: false, velocities: false, bytes: 0, dropped: "memory" };
+      r = { ...r, stored };
+      useRuns.setState((s) => ({ runs: s.runs.map((x) => (x.id === r.id ? { ...x, stored } : x)) }));
+    }
   }
   if (r.stored.trajectories) {
     const paths = h ? encodeTrajectories(h.flight) : from ? await readProjectFile(`${runDir(r.id)}/trajectories.bin`, from) : null;
@@ -260,23 +272,25 @@ function warn(detail: unknown) {
 export async function recordFlight(objectId: string, request: FlyRequest, flight: Flight): Promise<StoredRun | null> {
   const o = useApp.getState().objects.find((x) => x.id === objectId);
   if (o?.kind !== "pa") return null;
+  const mine = epoch;
   let velocities: Float64Array | null = flight.velocities ?? null;
   if (!velocities) velocities = await flightVelocities(objectId, flight.header.token).catch(() => null);
-  const project = useRuns.getState().project;
   const record = await buildRecord(o, request, flight, velocities);
-  if (!record) return null;
+  if (!record || mine !== epoch) return null; // another project was opened meanwhile
+  const project = useRuns.getState().project;
   hold(record.id, { flight, velocities });
   useRuns.setState((s) => ({ runs: [record, ...s.runs], shown: { ...s.shown, [objectId]: record.id } }));
-  if (record.stored.dropped) useApp.getState().log("warning", { key: record.stored.dropped === "trajectories" ? "log.runTrajectoriesDropped" : "log.runResultsDropped", params: { cap: useRuns.getState().config.capMb } });
-  if (project && project === useRuns.getState().project) {
+  if (record.stored.dropped) useApp.getState().log("warning", { key: record.stored.dropped === "trajectories" ? "log.runTrajectoriesDropped" : "log.runResultsDropped", params: { cap: Math.min(MAX_RUN_CAP_MB, useRuns.getState().config.capMb) } });
+  if (project) {
     try {
       await writeRun(record, project);
-      useRuns.setState((s) => ({ onDisk: { ...s.onDisk, [record.id]: true } }));
+      // On "save as" meanwhile, saveRuns wrote the run into the new folder and says so itself.
+      if (mine === epoch) useRuns.setState((s) => (s.project === project ? { onDisk: { ...s.onDisk, [record.id]: true } } : {}));
     } catch (err) {
       warn(err);
     }
   }
-  await prune();
+  if (mine === epoch) await prune();
   return record;
 }
 
@@ -346,7 +360,7 @@ export function selectedPair(): [string, string] | null {
 export function setRunsConfig(patch: Partial<RunsConfig>) {
   const config = { ...useRuns.getState().config, ...patch };
   config.keep = Math.max(1, Math.round(config.keep));
-  config.capMb = Math.max(1, config.capMb);
+  config.capMb = Math.min(MAX_RUN_CAP_MB, Math.max(1, config.capMb));
   useRuns.setState({ config });
   void prune();
 }
@@ -391,6 +405,7 @@ export async function readRuns(project: string): Promise<StoredRun[]> {
 
 /** A new or closed project: forget the history (untitled: nothing on disk). */
 export function resetRuns(project: string | null, config: RunsConfig = DEFAULT_RUNS_CONFIG) {
+  epoch++;
   held.clear();
   clearTimers();
   useResults.getState().comparePair(null);
@@ -400,8 +415,10 @@ export function resetRuns(project: string | null, config: RunsConfig = DEFAULT_R
 /** Opening a project: its stored runs. */
 export async function openRuns(project: string, config: RunsConfig): Promise<void> {
   resetRuns(project, config);
+  const mine = epoch;
   try {
     const runs = await readRuns(project);
+    if (mine !== epoch) return;
     useRuns.setState({ runs, onDisk: Object.fromEntries(runs.map((r) => [r.id, true as const])) });
   } catch (err) {
     warn(err);
@@ -413,19 +430,26 @@ export async function openRuns(project: string, config: RunsConfig): Promise<voi
  * the previous project's folder on "save as").
  */
 export async function saveRuns(project: string): Promise<void> {
-  const s = useRuns.getState();
-  const from = s.project && s.project !== project ? s.project : null;
-  const written: Record<string, true> = from ? {} : { ...s.onDisk };
-  for (const r of [...s.runs].reverse()) {
-    if (written[r.id]) continue;
+  const mine = epoch;
+  const was = useRuns.getState().project;
+  const from = was && was !== project ? was : null;
+  const written: Record<string, true> = {};
+  const tried = new Set<string>();
+  for (;;) {
+    // Read again each time: flights may finish while earlier runs are written.
+    const s = useRuns.getState();
+    const r = s.runs.findLast((x) => !tried.has(x.id) && (from !== null || !s.onDisk[x.id]));
+    if (!r) break;
+    tried.add(r.id);
     try {
       await writeRun(r, project, from && s.onDisk[r.id] ? from : null);
       written[r.id] = true;
     } catch (err) {
       warn(err);
     }
+    if (mine !== epoch) return; // another project was opened meanwhile
   }
-  useRuns.setState({ project, onDisk: written });
+  useRuns.setState((s) => ({ project, onDisk: from ? written : { ...s.onDisk, ...written } }));
 }
 
 /** The run a shown flight is (project file reference), or null. */
@@ -460,6 +484,7 @@ export async function restoreRun(o: PaObject, runId: string): Promise<RestoreOut
   const flight = await runFlight(r, true).catch(() => null);
   if (!flight) return "missing";
   runOfFlight.set(flight, r.id);
+  setRequestOf(flight, request, o);
   useApp.getState().updatePa(o.id, () => ({ flight: { status: "done", result: flight, error: null, stored: { runId: r.id } } }));
   useRuns.setState((s) => ({ shown: { ...s.shown, [o.id]: r.id } }));
   return "loaded";

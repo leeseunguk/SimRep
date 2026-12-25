@@ -576,6 +576,53 @@ fn time_add(time: vec2<f32>, h: f32) -> vec2<f32> {
 }
 fn finite(v: vec3<f32>) -> bool { return all((bitcast<vec3<u32>>(v)&vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u)); }
 
+// Earliest turning fraction at which the endpoint-Hermite path is already
+// behind one detector plane; 1 when there is none. `gap` is the signed start
+// distance, c/delta/slope the step's initial/total/final travel along it.
+fn plane_turn(gap: f32, c: f32, delta: f32, slope: f32, best_in: f32) -> f32 {
+    var best = best_in;
+    let a = 3.0*(c+slope-2.0*delta);
+    let b = 2.0*(3.0*delta-2.0*c-slope);
+    var roots = vec2<f32>(-1.0);
+    if abs(a) <= 1e-7*(abs(b)+abs(c)) {
+        if b != 0.0 { roots.x = -c/b; }
+    } else {
+        let disc = b*b-4.0*a*c;
+        if disc >= 0.0 {
+            let w = -0.5*(b+select(-1.0,1.0,b >= 0.0)*sqrt(disc));
+            if w != 0.0 { roots = vec2<f32>(w/a,c/w); }
+        }
+    }
+    for (var k=0u; k<2u; k++) {
+        let t = roots[k];
+        if t > 0.0 && t < best {
+            let at = t*delta+t*(1.0-t)*((1.0-t)*(c-delta)-t*(slope-delta));
+            if (gap > 0.0 && at >= gap) || (gap < 0.0 && at <= gap) { best = t; }
+        }
+    }
+    return best;
+}
+fn detector_turn(q: Coordinate, u: vec3<f32>, end: Phase, h: f32) -> f32 {
+    let m0 = h*velocity(u);
+    let m1 = h*velocity(end.u);
+    let start = physical(q);
+    var n = root.stop_plane.xyz;
+    var best = plane_turn(root.stop_plane.w-dot(n,start),dot(n,m0),dot(n,end.d),dot(n,m1),1.0);
+    if !WORKBENCH {
+        n = root.detector.xyz;
+        return plane_turn(root.detector.w-dot(n,start),dot(n,m0),dot(n,end.d),dot(n,m1),best);
+    }
+    let point = root_world(q);
+    for (var i=0u; i<select(root.dims.w,root.physics.x+root.physics.y,PHYSICS); i++) {
+        let plane = instances[i].detector;
+        if all(plane.xyz == vec3<f32>(0.0)) { continue; }
+        let normal = instances[i].axes[0].xyz*plane.x+instances[i].axes[1].xyz*plane.y+instances[i].axes[2].xyz*plane.z;
+        n = vec3<f32>(dot(root.axes[0].xyz,normal),dot(root.axes[1].xyz,normal),dot(root.axes[2].xyz,normal));
+        best = plane_turn(plane.w-dot(normal,point-instances[i].origin.xyz),dot(n,m0),dot(n,end.d),dot(n,m1),best);
+    }
+    return best;
+}
+
 fn save_sample(index: u32, q: Coordinate, u: vec3<f32>, time: vec2<f32>) {
     samples[index] = Sample(vec4<f32>(physical(q), time.x), vec4<f32>(u, time.y));
 }
@@ -645,12 +692,20 @@ fn fly(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
         if field_invalid { reason.code = 7u; break; }
         if h <= 0.0 || all(time_add(time, h) == time) { reason.code = 6u; break; }
         let absolute_time = ion.metadata.y + (ion.metadata.z + time.x + time.y);
-        h = min(h, next_voltage_event(absolute_time) - absolute_time);
+        // An edge closer than the relative clock resolves (birth far from
+        // absolute zero) starts this step on its right side, as on the CPU.
+        var start_time = absolute_time;
+        var next_edge = next_voltage_event(start_time);
+        while next_edge > start_time && next_edge - start_time <= time.x * 5.9604645e-8 {
+            start_time = next_edge;
+            next_edge = next_voltage_event(start_time);
+        }
+        h = min(h, next_edge - start_time);
         if COLLISION == 1u {
             let rate = collision_rate(u);
             if rate > 0.0 { h = min(h,min(hazard,1.0/root.collision_limits.y)/rate); }
         }
-        var trial = deterministic_trial(q, u, h, ion.metadata.x, absolute_time);
+        var trial = deterministic_trial(q, u, h, ion.metadata.x, start_time);
         trials++;
         if field_invalid || !finite(trial.phase.d) || !finite(trial.phase.u) || !(trial.error <= 3.402823e38) {
             reason.code = 7u; break;
@@ -681,6 +736,14 @@ fn fly(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
                 saved_hit = hit;
                 localization = 27u;
                 h *= 0.5;
+                continue;
+            }
+            // Retry up to the turning point when both endpoints are on the
+            // same side of a detector that was crossed twice.
+            let turn = detector_turn(q, u, trial.phase, h);
+            if turn < 0.99999 && any(time_add(time, h*turn) != time) {
+                rejected++;
+                h *= turn;
                 continue;
             }
         }

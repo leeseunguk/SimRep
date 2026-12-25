@@ -6,6 +6,7 @@ import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { Switch } from "../components/ui/Switch";
 import { useI18n } from "../i18n";
 import { paElectrodes } from "../scene/electrodes";
+import { flown } from "../scene/simulation";
 import type { PaObject } from "../state/store";
 import { autoBins, extent, fwhm, histogram, histYRange, padRange, QUANTITIES, resolvingPower, runOf, select, stats, UNITS, type Quantity, type RunData } from "./analysis";
 import { digitsFor, Select, Tool, useBinOptions, useFigure, useFilterOptions, useQuantityLabel } from "./common";
@@ -20,7 +21,7 @@ import styles from "./ResultsPanel.module.css";
 export function useRunDetail() {
   const { t, num } = useI18n();
   return (o: PaObject) => {
-    const volts = paElectrodes(o)
+    const volts = paElectrodes(flown(o))
       .filter((e) => e.kind === "adjustable" && e.number)
       .map((e) => `#${e.number} ${num(e.voltage ?? 0, 1)} V`)
       .join(", ");

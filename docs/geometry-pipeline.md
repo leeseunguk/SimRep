@@ -213,7 +213,13 @@ not a valid conversion. Source binary encodings are unchanged.
 `fly` automatically loads the sibling `<stem>.cuts.json`, or accepts
 `--cuts path/to/geometry.json`. `--no-cuts` disables pickup for a staircase
 comparison. A malformed, incompatible, or explicitly missing sidecar fails;
-it is not silently ignored. V3 initial membership uses source CSG or mesh
+it is not silently ignored. `fly`, `aperture-check` and Python also reject a
+sidecar (sibling or explicit) of another geometry: its grid, its electrode node
+mask and the numbering recorded in PA0/PA# must agree with the PA. This catches
+a `lens.cuts.json` left over after `gem2pa` and `refine` of an edited GEM; rerun
+`refine-geometry`, or use `--no-cuts`. It cannot catch an edit that moves a
+surface by less than a cell without changing any electrode node, because the
+staircase PA is then identical. V3 initial membership uses source CSG or mesh
 classification. Conservative segment tracing on exact composite CSG finds the
 first conductor even when both accepted
 step endpoints are vacuum; bracketed roots are bisected and the flight is

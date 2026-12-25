@@ -28,9 +28,11 @@ fn sparse_oversized_read_is_refused_before_allocating() {
     let project = dir.join("lens.simrep").to_string_lossy().into_owned();
     let data = projectdir::data_dir(&project).unwrap();
     std::fs::create_dir_all(data.join("ai")).unwrap();
+    std::fs::create_dir_all(data.join("large")).unwrap();
     for (name, limit) in [
         ("large.bin", projectdir::MAX_READ_BYTES),
-        ("ai/large.json", projectdir::MAX_METADATA_READ_BYTES),
+        ("ai/large.json", projectdir::MAX_CHAT_BYTES),
+        ("large/run.json", projectdir::MAX_METADATA_READ_BYTES),
     ] {
         let file = std::fs::File::create(data.join(name)).unwrap();
         file.set_len(limit + 1).unwrap();
@@ -72,4 +74,25 @@ fn listing_depth_budget_bounds_nested_projects() {
     let result = projectdir::list(&project, "");
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(result.is_err());
+}
+
+/// Whatever is written can be read back; a file over the read limit is refused when it is written.
+#[test]
+fn a_long_chat_reads_back_and_an_unreadable_file_is_not_written() {
+    let dir = std::env::temp_dir().join(format!("simrep-projectdir-chat-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("lens.simrep").to_string_lossy().into_owned();
+    // 20 replies of 20 000 Korean characters (src/ai/history.ts TEXT_MAX) are 1.2 MB.
+    let chat = "이".repeat(20 * 20_000);
+    projectdir::write(&project, "ai/chat.json", chat.as_bytes()).unwrap();
+    let back = projectdir::read(&project, "ai/chat.json").map(|b| b == chat.as_bytes());
+    let huge = vec![b' '; projectdir::MAX_METADATA_READ_BYTES as usize + 1];
+    let refused = projectdir::write(&project, "runs/r1/run.json", &huge).is_err();
+    let written = projectdir::data_dir(&project)
+        .unwrap()
+        .join("runs/r1/run.json")
+        .exists();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(back.unwrap());
+    assert!(refused && !written);
 }
