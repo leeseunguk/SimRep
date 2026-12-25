@@ -67,7 +67,9 @@ Accuracy authority remains our analytic and self-converged references in
 `docs/physics-space-charge.md`: direct and PIC both show second-order dt
 halving; a uniform sphere agrees with its continuum envelope to 0.33%,
 direct/PIC radius scales agree to 0.027%, and a uniform cylindrical PIC beam
-agrees with the analytic envelope integration to 0.0171%.
+agrees with the analytic envelope integration to 0.0277% (re-measured
+2026-12-25 with the Ruyten radial deposit; 0.0171% with the earlier
+linear-in-r deposit).
 
 ## Independent accuracy verdict
 
@@ -324,8 +326,10 @@ including small nonzero sources rather than a unit-voltage fallback.
 At N=256 with staggered births, external E/B and a 17³ Cartesian mesh, maximum
 CPU/GPU differences were 1.45908e-14 V/mm in gathered field, 4.44089e-16 mm
 in final position, and 1.69725e-14 mm/us in velocity. The independent
-cylindrical CIC/gather comparison was within 7.45290e-14 V/mm. These are
-actual hardware results, not the Linux software-adapter check.
+cylindrical deposit/gather comparison was within 7.43294e-14 V/mm
+(re-measured 2026-12-25 with the Ruyten radial deposit, in a run that
+reproduced the other three figures). These are actual hardware results, not
+the Linux software-adapter check.
 
 The bounded compute study uses 100,000 identical launches in a 33³ mesh,
 total charge 1e-15 C, dt=0.0002 us, duration 0.0006 us (three global steps),

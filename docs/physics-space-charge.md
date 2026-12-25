@@ -336,7 +336,12 @@ are explicit in `bench/space-charge.md`.
 * uniform, axially Neumann cylindrical beam expansion:
   `R''=lambda (q/m) ELECTRIC_ACCELERATION/(2*pi*epsilon_0*R)`.
   At 0.2 us with 576 ring/axial quadrature samples, the independent analytic
-  envelope integration gives 1.16878562 and PIC gives 1.16858552 (0.0171%).
+  envelope integration gives 1.16878562 and PIC gives 1.16846211 (0.0277%).
+  Halving the mesh cell and the ring spacing together reduces the difference
+  to 0.0066% and then 0.0014%, so it is second-order discretization error. The
+  earlier linear-in-r deposit gave a smaller difference in this integrated
+  radius (0.0171%, 0.0041%, 0.0008%) with the same order, although its density
+  on the axis was 4/3 of the exact value.
 
 `crates/simrep-solve/tests/poisson.rs` independently checks exact manufactured
 planar/cylindrical quadratic sources on anisotropic grids, the axis stencil,
